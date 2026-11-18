@@ -60,10 +60,16 @@ print("ok")
 # a gallery added by hand is detected when the scene is opened (GET), without a scan, and updated_at is not bumped
 cc = db.connect(); f2 = fid["other.mp4"]; before = cc.execute("SELECT updated_at FROM films WHERE id=?", (f2,)).fetchone()[0]
 op = cc.execute("SELECT path FROM files WHERE film_id=?", (f2,)).fetchone()[0]
-assert not cl.get(f"/api/films/{f2}").json.get("gallery_count")
+# (since 427c83b the disk probe runs off the request thread: the GET kicks it, the next GET shows the result)
+import threading
+def get_settled(url):
+    before = set(threading.enumerate()); cl.get(url)
+    for t in set(threading.enumerate()) - before: t.join(30)
+    return cl.get(url)
+assert not get_settled(f"/api/films/{f2}").json.get("gallery_count")
 jpg(os.path.join(gallery.canonical_dir(op), "z.jpg"), 8, 8)
-assert cl.get(f"/api/films/{f2}").json["gallery_count"] == 1
+assert get_settled(f"/api/films/{f2}").json["gallery_count"] == 1
 import shutil; shutil.rmtree(gallery.canonical_dir(op))
-assert not cl.get(f"/api/films/{f2}").json.get("gallery_count")
+assert not get_settled(f"/api/films/{f2}").json.get("gallery_count")
 assert db.connect().execute("SELECT updated_at FROM films WHERE id=?", (f2,)).fetchone()[0] == before
 print("ok (hand-added gallery)")

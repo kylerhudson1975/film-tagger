@@ -3,6 +3,12 @@ d = tempfile.mkdtemp(); os.environ["FILMTAGGER_DB"] = os.path.join(d, "films.db"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app, db, tpdb
 cl = app.app.test_client()
+import threading
+def get_settled(url):
+    """The person GET never blocks on ThePornDB; it starts a background lookup. Wait for the threads it started."""
+    before = set(threading.enumerate()); r = cl.get(url)
+    for t in set(threading.enumerate()) - before: t.join(30)
+    return r
 assert cl.post("/api/people/new", data={"name": "  "}).status_code == 400
 r = cl.post("/api/people/new", data={"name": "Jane Indie", "aliases": "J. Indie, Janie", "nationality": "Dutch", "height": "170cm",
             "links": "IAFD: https://www.iafd.com/person.rme/id=x\nhttps://x.com/janeindie", "bio": "Hand bio",
@@ -21,7 +27,8 @@ assert [x["name"] for x in cl.get("/api/people/search?q=jane ind").json["people"
 c = db.connect(); c.execute("INSERT INTO films(title,kind,cast_) VALUES('S','scene','Jane Indie')"); db.set_setting(c, "tpdb_key", "t"); c.commit()
 perf = {"id": "z", "name": "Jane Indie", "bio": "TPDB bio", "image": "https://e/i.jpg", "extras": {"nationality": "German", "birthplace": "Utrecht"}}
 tpdb.call_retry = lambda path, tok, **k: {"data": [perf]} if path == "/performers" else {"data": perf}
-pp = cl.get(f"/api/person/{pid}?refresh=1").json["person"]
+get_settled(f"/api/person/{pid}?refresh=1")
+pp = cl.get(f"/api/person/{pid}").json["person"]
 assert pp["bio"] == "Hand bio" and pp["nationality"] == "Dutch" and pp["place"] == "Utrecht"
 assert cl.get(pp["photo"]).data == b"\x89PNG fake"
 # edit links via JSON

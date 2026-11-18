@@ -239,7 +239,7 @@ def test_single_performer_charity_case(monkeypatch):
 def test_noisy_subprocess_does_not_stall(monkeypatch, tmp_path):
     script = ("import sys,os\nd=sys.argv[1]\nfor i in range(5000): sys.stderr.write('[vipr][warning] noisy line %d\\n' % i)\n"
               "os.makedirs(d, exist_ok=True); open(os.path.join(d,'a.jpg'),'wb').write(b'x'*20000)\nsys.stderr.write('done\\n')\n")
-    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest])
+    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest, url])  # URL last, like gallery-dl (a retry inserts --sleep-request before it)
     dest = str(tmp_path / "v - GALLERY"); t = time.time()
     fg.run_download("https://vipergirls.to/threads/1", dest, timeout=30)
     assert time.time() - t < 20 and not fg.DL["error"] and fg.DL["files"] == 1 and fg.DL["rc"] == 0
@@ -247,7 +247,7 @@ def test_noisy_subprocess_does_not_stall(monkeypatch, tmp_path):
 
 def test_dead_set_stops_early_with_plain_message(monkeypatch, tmp_path):
     script = ("import sys,time\nfor i in range(200):\n sys.stderr.write('[vipr][error] NotFoundError: Requested image could not be found\\n'); sys.stderr.flush(); time.sleep(0.01)\n")
-    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest])
+    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest, url])  # URL last, like gallery-dl (a retry inserts --sleep-request before it)
     dest = tmp_path / "v - GALLERY"
     fg.run_download("https://vipergirls.to/threads/1", str(dest), timeout=30)
     assert fg.DL["files"] == 0 and fg.DL["error"] == fg.MISSING_MSG and "missing" in fg.DL["error"]
@@ -263,7 +263,7 @@ def test_placeholders_removed_and_dead_set_message(monkeypatch, tmp_path):
     script = ("import sys,os,time\nd=sys.argv[1]; os.makedirs(d, exist_ok=True)\n"
               "for i in range(12): open(os.path.join(d,'it%d.jpg'%i),'wb').write(b'\\x01'*8183)\n"
               "for i in range(4): open(os.path.join(d,'dup%d.jpg'%i),'wb').write(b'\\x02'*30000)\n")
-    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest])
+    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest, url])  # URL last, like gallery-dl (a retry inserts --sleep-request before it)
     dest = tmp_path / "p - GALLERY"
     fg.run_download("https://vipergirls.to/threads/1", str(dest), timeout=30)
     assert fg.DL["files"] == 0 and fg.DL["removed"] == 16 and fg.DL["error"] == fg.MISSING_MSG and "deleted" in fg.DL["error"]
@@ -505,7 +505,7 @@ def test_partial_set_not_stopped_as_dead(monkeypatch, tmp_path):
               "for i in range(3): open(os.path.join(d,'%d.jpg'%i),'wb').write(bytes([i+1])*20000)\n"
               "for i in range(30): sys.stderr.write('[vipr][error] NotFoundError: Requested image could not be found\\n')\n"
               "open(os.path.join(d,'last.jpg'),'wb').write(b'z'*20000)\n")
-    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest])
+    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: [sys.executable, "-c", script, dest, url])  # URL last, like gallery-dl (a retry inserts --sleep-request before it)
     fg.run_download("https://vipergirls.to/threads/1", str(tmp_path / "g"), timeout=60)
     assert fg.DL["files"] == 4 and fg.DL["error"] == "30 failed (image removed from host)"
 
@@ -521,7 +521,7 @@ def test_failed_counted_against_title_count(monkeypatch, tmp_path):
               "for i in range(74): open(os.path.join(d,'%d.jpg'%i),'wb').write(bytes([i+1])*20000)\n"
               "for i in range(41): sys.stderr.write('[vipr][error] NotFoundError: Requested image could not be found\\n')\nsys.exit(4)\n")
     n = []
-    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: n.append(1) or [sys.executable, "-c", script, dest])
+    monkeypatch.setattr(fg, "gallery_dl_cmd", lambda url, dest: n.append(1) or [sys.executable, "-c", script, dest, url])  # URL last, like gallery-dl (a retry inserts --sleep-request before it)
     monkeypatch.setattr(fg, "expected_count", lambda url: 75)
     fg.run_download("https://vipergirls.to/threads/7285707", str(tmp_path / "g"), timeout=60)
     assert fg.DL["files"] == 74 and fg.DL["failed"] == 1 and fg.DL["error"] == "1 failed (image removed from host)" and len(n) == 3

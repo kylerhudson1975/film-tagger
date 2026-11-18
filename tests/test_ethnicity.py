@@ -24,7 +24,14 @@ for i, n in enumerate(names, 1):
     c.execute("INSERT INTO films(id,title,kind,cast_) VALUES(?,?,?,?)", (i, f"S{i}", "scene", n))
     c.execute("INSERT INTO files(film_id,path) VALUES(?,?)", (i, rf"D:\S\S{i}.mp4"))
 c.commit(); cl = app.app.test_client()
-ids = {n: cl.get("/api/person/lookup?name=" + n).json["id"] for n in names}
+import threading
+def get_settled(url):
+    """The person GET never blocks on ThePornDB; it starts a background lookup. Wait for the threads it started,
+    so a late catalogue load can't call ThePornDB in the middle of the ethnicity job below."""
+    before = set(threading.enumerate()); r = cl.get(url)
+    for t in set(threading.enumerate()) - before: t.join(30)
+    return r
+ids = {n: get_settled("/api/person/lookup?name=" + n).json["id"] for n in names}
 # ThePornDB fill is add-only and normalised, with its source recorded
 row = c.execute("SELECT * FROM people WHERE id=?", (ids["Ana Lopez"],)).fetchone()
 P.apply_tpdb(c, row, {"id": "tpA", "extras": {"ethnicity": "Latin", "nationality": "Colombian"}})
@@ -36,7 +43,7 @@ assert c.execute("SELECT ethnicity FROM people WHERE id=?", (ids["Ana Lopez"],))
 # hand edit: stored normalised, source 'hand edit', locked against automatic fills
 e = cl.post(f"/api/person/{ids['Cy Hand']}/edit", json={"ethnicity": "caucasian"}).json
 assert e["ok"] and "ethnicity" in e["edited"]
-pp = cl.get(f"/api/person/{ids['Cy Hand']}").json["person"]
+pp = get_settled(f"/api/person/{ids['Cy Hand']}").json["person"]
 assert pp["ethnicity"] == "White" and pp["ethnicity_source"] == "manual", pp
 cl.post(f"/api/person/{ids['Cy Hand']}/edit", json={"ethnicity": ""})  # cleared by hand: stays empty and locked
 row = c.execute("SELECT * FROM people WHERE id=?", (ids["Cy Hand"],)).fetchone()

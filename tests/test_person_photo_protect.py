@@ -6,14 +6,21 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app, db, tpdb, people
 people.TPDB_PAGE_SLEEP = False
 people.TPDB_PAGE_TRIES = 2
-people.TPDB_PAGE_ROUNDS = 2, people as P
+people.TPDB_PAGE_ROUNDS = 2
+import people as P
 cl = app.app.test_client()
+import threading
+def get_settled(url):
+    """The person GET never blocks on ThePornDB; it starts a background lookup. Wait for the threads it started."""
+    before = set(threading.enumerate()); r = cl.get(url)
+    for t in set(threading.enumerate()) - before: t.join(30)
+    return r
 # ThePornDB performer with an image, then Kyle uploads his own photo
 c = db.connect(); c.execute("INSERT INTO films(title,kind,cast_) VALUES('S','scene','Pat Perf')"); db.set_setting(c, "tpdb_key", "t"); c.commit()
 perf = {"id": "z", "name": "Pat Perf", "image": "https://e/one.jpg", "extras": {}}
 tpdb.call_retry = lambda path, tok, **k: {"data": [perf]} if path == "/performers" else {"data": perf}
 pid = c.execute("INSERT INTO people(name,name_norm) VALUES('Pat Perf','pat perf')").lastrowid; c.commit()
-cl.get(f"/api/person/{pid}?refresh=1")
+get_settled(f"/api/person/{pid}?refresh=1")
 row = lambda i=pid: c.execute("SELECT * FROM people WHERE id=?", (i,)).fetchone()
 assert row()["image_url"] == "https://e/one.jpg" and not P.photo_locked(row())
 assert cl.post(f"/api/person/{pid}/photo/upload", data={"photo": (io.BytesIO(b"MINE1"), "a.jpg")}, content_type="multipart/form-data").json["ok"]
@@ -21,7 +28,7 @@ assert P.photo_locked(row()) and "photo" in json.loads(row()["edited_fields"])
 first = row()["photo_file"]
 # refresh / career job / Load: ThePornDB has a new image -> the hand photo and its sources stay
 perf["image"] = "https://e/two.jpg"
-cl.get(f"/api/person/{pid}?refresh=1")
+get_settled(f"/api/person/{pid}?refresh=1")
 assert row()["image_url"] == "https://e/one.jpg" and row()["photo_file"] == first
 P.apply_tpdb(c, row(), perf); P.apply_tpdb(c, row(), perf, fill_only=True)
 assert row()["image_url"] == "https://e/one.jpg" and row()["photo_file"] == first
