@@ -1409,6 +1409,10 @@ def init(app, tmdb, posters_dir):
 
     def fetch(c, key, row, keep_profile=False, tmdb_primary=False):
         p = tmdb(f"person/{row['tmdb_person_id']}", key, append_to_response="combined_credits", include_adult="true")
+        # Re-read after the TMDB call: the first-open ThePornDB lookup runs in a background thread and may have made this a
+        # ThePornDB profile meanwhile; a stale row would let the TMDB bio/source overwrite it.
+        row = c.execute("SELECT * FROM people WHERE id=?", (row["id"],)).fetchone() or row
+        if not tmdb_primary and (row["source"] or "") in ("tpdb", "manual"): keep_profile = True
         cc = p.get("combined_credits") or {}
         keep = lambda x: (x.get("media_type") or "movie") in ("movie", "tv")
         credits = dict(cast=[_norm_combined_credit(x, "cast") for x in cc.get("cast", []) if keep(x)],
@@ -1430,7 +1434,11 @@ def init(app, tmdb, posters_dir):
                 and not (k in PHOTO_AUTO and photo_locked(row))}  # a hand-set photo is never replaced by a refresh
         g = TMDB_GENDER.get(p.get("gender"))
         if g and not row["gender"] and "gender" not in edited: sets["gender"] = g  # add-only
-        c.execute("UPDATE people SET " + ", ".join(f"{k}=?" for k in sets) + " WHERE id=?", list(sets.values()) + [row["id"]])
+        guard = "" if keep_profile or tmdb_primary else " AND COALESCE(source,'') NOT IN ('tpdb','manual')"
+        cur = c.execute("UPDATE people SET " + ", ".join(f"{k}=?" for k in sets) + " WHERE id=?" + guard, list(sets.values()) + [row["id"]])
+        if guard and cur.rowcount == 0:  # became a ThePornDB/manual profile this instant: only store the filmography
+            fs = {k: v for k, v in sets.items() if k in ("credits_json", "known_for", "fetched_at")}
+            c.execute("UPDATE people SET " + ", ".join(f"{k}=?" for k in fs) + " WHERE id=?", list(fs.values()) + [row["id"]])
         c.commit()
         if not row["deathday"] and "deathday" not in sets and "deathday" not in edited and "pytest" not in __import__("sys").modules:
             threading.Thread(target=death_wikidata, args=([row["id"]],), daemon=True).start()  # Wikidata P570 (TMDB id link), off the request

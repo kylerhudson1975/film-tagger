@@ -41,8 +41,13 @@ def tp(path, tok, **k):
 tpdb.call_retry = tp
 cl = app.app.test_client()
 import time
+import threading
 def page(name):
+    before = set(threading.enumerate())
     pid = cl.get("/api/person/lookup?name=" + name).json["id"]
+    cl.get(f"/api/person/{pid}")
+    for t in set(threading.enumerate()) - before:  # the first-open ThePornDB profile lookup runs in the background
+        if t.name.endswith("(run)"): t.join(30)
     for _ in range(100):  # ThePornDB scene list loads in the background
         j = cl.get(f"/api/person/{pid}").json
         if not j.get("scenes_loading"): return j
