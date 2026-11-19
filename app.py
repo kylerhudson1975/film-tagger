@@ -1305,6 +1305,32 @@ def upgrade_file_subtitles(fid):
         except Exception: pass
     return jsonify(renamed=done, errors=errors)
 
+# ---------- Relocate file: the video was moved/renamed outside the app; repoint only its location (relocate.py) ----------
+import relocate as relocatemod
+
+@app.post("/api/films/<int:fid>/relocate")
+def relocate_file(fid):
+    """{file_id (or old_path), path, dry_run, rename_gallery, merge_duplicate}. Changes only location data; never metadata,
+    never starts a TMDB match / fill / smart-tag."""
+    d = (request.json or {}) if request.is_json else {}
+    c = C()
+    if d.get("file_id") in (None, "") and d.get("old_path"):
+        r = c.execute("SELECT id FROM files WHERE film_id=? AND path=? COLLATE NOCASE", (fid, d["old_path"])).fetchone()
+        if not r: return jsonify(error="That file does not belong to this item"), 400
+        d["file_id"] = r[0]
+    if d.get("dry_run", True):
+        p, err = relocatemod.plan(c, fid, d.get("file_id"), d.get("path"))
+        if err: return jsonify(error=err[0]), err[1]
+        return jsonify(dict(p, dry_run=True))
+    try: r, err = relocatemod.apply(c, fid, d.get("file_id"), d.get("path"), rename_gallery=bool(d.get("rename_gallery")),
+                                    merge_duplicate=bool(d.get("merge_duplicate")))
+    except OSError as e: return jsonify(error=f"Relocate failed: {e}"), 500
+    if err: return jsonify(error=err[0]), err[1]
+    try: r["gallery"] = scene_gallery(c, fid)[1]  # re-detect beside the new file (updates gallery_path/count only)
+    except Exception: r["gallery"] = None
+    r["gallery_count"] = (c.execute("SELECT gallery_count FROM films WHERE id=?", (fid,)).fetchone() or [None])[0]
+    return jsonify(r)
+
 @app.post("/api/films/merge")
 def merge_films():
     c = C(); ids = request.json["ids"]; keep = ids[0]
