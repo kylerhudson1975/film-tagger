@@ -1024,6 +1024,28 @@ def delete_film(fid):  # removes the library entry only; never touches files
     else: db.exclude_film(c, fid)  # remembered so scans never re-add it; the file itself is left alone
     c.commit(); return ok()
 
+@app.post("/api/films/<int:fid>/readd")
+def readd_film(fid):
+    """Start over: drop this item and its metadata WITHOUT putting its files on the Removed list, then scan its library
+    folder so the file comes back as a fresh item (title/year guessed from the current file/folder name, then the usual
+    TMDB lookup). Files on disk are never touched."""
+    c = C()
+    paths = [r[0] for r in c.execute("SELECT path FROM files WHERE film_id=?", (fid,))]
+    if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone(): return jsonify(error="not found"), 404
+    if not paths: return jsonify(error="This item has no file on record to re-add"), 400
+    c.execute("DELETE FROM films WHERE id=?", (fid,)); c.commit()
+    roots = [x for x in (db.get_setting(c, "roots", []) or []) + db.scene_roots(c) if x]
+    todo = list(dict.fromkeys(r for r in (next((x for x in roots if db.under(p, x)), None) for p in paths) if r and os.path.isdir(r)))
+    new_ids = []
+    if todo:
+        db.scan(c, todo)
+        for p in paths:
+            r = c.execute("SELECT film_id FROM files WHERE path=? COLLATE NOCASE", (p,)).fetchone()
+            if r: new_ids.append(r[0])
+        try: start_poster_job(only_if_any=True)  # the normal post-scan TMDB lookup for items with no poster / id
+        except Exception: pass
+    return ok(new_ids=new_ids, rescanned=todo)
+
 # ---------- Delete files & remove from library: whole film folder when safe, else own video(s)+gallery; permanent ----------
 def _df_roots(c):
     rs = list(db.get_setting(c, "roots", []) or []) + list(db.get_setting(c, "scene_roots", []) or [])
