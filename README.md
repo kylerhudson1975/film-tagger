@@ -465,7 +465,7 @@ Mark one or more folders as **Scenes libraries** (Library & Settings) for indivi
 - **TV movies and miniseries** are catalogued as films, with TMDB's TV data used when there's no movie match.
 - **Smart tagging (AI):** queue films and let an AI suggest tags and a primary genre. Every suggestion waits for your approval. Two ways:
   - **No key needed:** copy the ready-made prompt into any AI chatbot and paste back its JSON reply.
-  - **Bring your own key:** connect any OpenAI-compatible API (OpenAI, OpenRouter, xAI, or local Ollama / LM Studio) for one-click "Tag now".
+  - **Bring your own key:** connect any OpenAI-compatible API (OpenAI, OpenRouter, xAI, or local Ollama / LM Studio) to process the smart-tag queue.
 - **AZNude Status** per film (see below).
 
 ## Porn Scenes features

@@ -134,8 +134,7 @@ Then EITHER:
      2. Fill in the Endpoint URL, Model name and API key from your AI
         provider (examples are shown on screen), then "Save AI settings"
         and "Test connection".
-     3. Click "Process smart-tag queue", or right-click any film and
-        choose "Tag now with my AI".
+     3. Click "Process smart-tag queue".
      Note: AI providers may charge for use. Check their prices.
 
 Finally, click "AI review" (top bar) and approve or reject the
