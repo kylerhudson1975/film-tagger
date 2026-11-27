@@ -541,8 +541,6 @@ def remove_poster(fid):
 # ---------- Find Posters: pick any TMDB poster for a mainstream movie (stored as a hand-set custom_poster) ----------
 POSTER_BACKUP_DIR = os.path.join(POSTERS_DIR, "backup")
 TMDB_IMG = "https://image.tmdb.org/t/p/"
-FP_LANGS = ("en,null,de,fr,es,it,pt,nl,sv,da,no,fi,is,pl,cs,sk,hu,ro,bg,el,tr,ru,uk,sr,hr,sl,lt,lv,et,he,ar,fa,hi,"
-            "th,vi,id,ms,ja,ko,zh,ca,eu,gl,ka")
 import re as _fp_re
 FP_PATH_RE = _fp_re.compile(r"^/[A-Za-z0-9_\-]+\.(jpg|jpeg|png|webp)$")
 
@@ -629,7 +627,10 @@ def findposters(fid):
     if not r["tmdb_id"]: return jsonify(matched=False, error="Not matched on TMDB", posters=[], can_restore=can_restore)
     key = db.get_setting(c, "tmdb_key", "")
     if not key: return jsonify(error="No TMDB API key set in Settings"), 400
-    try: m = tmdb(tmdb_item_path(r["tmdb_id"], r["tmdb_kind"], "/images"), key, include_image_language=FP_LANGS)
+    # Do not pass include_image_language: TMDB only honours the first 5 codes, so a long
+    # list (en,null,de,fr,es,it,...) silently drops everything else (e.g. Italian-only films).
+    # With no language filter, /images returns every poster; we still sort English / no-language first.
+    try: m = tmdb(tmdb_item_path(r["tmdb_id"], r["tmdb_kind"], "/images"), key)
     except Exception as e:
         msg, code = _fp_err(e); return jsonify(error=msg), code
     out = []
