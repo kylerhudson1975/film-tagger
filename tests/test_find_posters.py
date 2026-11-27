@@ -61,6 +61,23 @@ class FindPosters(unittest.TestCase):
         A.tmdb = boom
         r = self.cl.get(f"/api/films/{self.fid}/findposters")
         self.assertEqual(r.status_code, 502); self.assertNotIn("secret-key", r.get_data(as_text=True))
+        self.assertEqual(r.get_json()["error"], "Network/TMDB error: URLError")
+
+    def test_tmdb_error_shows_socket_reason(self):
+        class WinSockErr(OSError):
+            def __init__(self):
+                super().__init__(13, "An attempt was made to access a socket in a way forbidden by its access permissions")
+                self.winerror = 10013
+                self.strerror = "An attempt was made to access a socket in a way forbidden by its access permissions"
+        def boom(path, key, **p):
+            raise urllib.error.URLError(WinSockErr())
+        A.tmdb = boom
+        r = self.cl.get(f"/api/films/{self.fid}/findposters")
+        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.get_json()["error"],
+            "Network/TMDB error: URLError: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions (Windows blocked the connection — often a firewall or VPN kill switch)")
+        self.assertNotIn("secret-key", r.get_data(as_text=True))
+        self.assertNotIn("themoviedb", r.get_data(as_text=True))
 
     def test_rejects_bad_path(self):
         r = self.cl.post(f"/api/films/{self.fid}/findposters/set", json={"file_path": "../../x.jpg"})

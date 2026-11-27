@@ -584,13 +584,41 @@ def _fp_movie(c, fid):
     if r["kind"] == "scene": return None, (jsonify(error="Find Posters is only for movies, not scenes"), 400)
     return r, None
 
+def _fp_net_reason(e):
+    """Describe a network error without including a URL or API key (URLError.reason can be either)."""
+    name = type(e).__name__
+    reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else None
+    obj = reason if reason is not None else e
+    if isinstance(obj, OSError):
+        msg = (obj.strerror or "").strip()
+        win = getattr(obj, "winerror", None)
+        if win is not None:
+            text = f"{name}: [WinError {win}] {msg}".strip()
+            if win == 10013:
+                text += " (Windows blocked the connection — often a firewall or VPN kill switch)"
+            return text
+        if obj.errno is not None:
+            return f"{name}: [Errno {obj.errno}] {msg}".strip()
+        return f"{name}: {type(obj).__name__}"
+    if isinstance(obj, str):
+        s = obj.strip()
+        # A raw URLError("https://...?api_key=...") must stay hidden
+        if _fp_re.search(r"https?://|api_key=|Bearer\s|eyJ", s, _fp_re.I):
+            return name
+        if 0 < len(s) <= 160:
+            return f"{name}: {s}"
+        return name
+    if obj is not None and obj is not e:
+        return f"{name}: {type(obj).__name__}"
+    return name
+
 def _fp_err(e):
     if isinstance(e, urllib.error.HTTPError):
         if e.code == 401: return "TMDB rejected the API key (401)", 502
         if e.code == 404: return "TMDB has no such movie (404)", 404
         if e.code == 429: return "TMDB is rate limiting; try again in a moment", 429
         return f"TMDB error {e.code}", 502
-    return f"Network/TMDB error: {type(e).__name__}", 502  # never str(e): keep any URL (and key) out of replies/logs
+    return f"Network/TMDB error: {_fp_net_reason(e)}", 502
 
 @app.get("/api/films/<int:fid>/findposters")
 def findposters(fid):
