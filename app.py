@@ -1030,7 +1030,7 @@ def update_film(fid):
     if old["kind"] == "scene" and changed & set(SCENE_NAME_FIELDS):  # Rename on Save (an .mkv also gets the edited title)
         try: _, rename_note, mkv = rename_scene_file(c, fid)
         except OSError as e: rename_note = f"Saved, but the file could not be renamed: {e}"
-    elif old["kind"] != "scene" and changed & {"title", "year"}:
+    elif (old["kind"] or "") != "scene" and changed & {"title", "year"}:
         try:
             _, rename_note, mkv = rename_movie_file(c, fid)
         except OSError as e:
@@ -4306,9 +4306,10 @@ def _stem_sidecars(folder, stem, video_path, new_dir, new_stem):
         out.append((p, dest, kind))
     return out
 
-def plan_movie_rename(c, fid, title=None, year=None):
+def plan_movie_rename(c, fid, title=None, year=None, strict=False):
     """Planned folder/file/sidecar moves for one movie to the standard 'Title (Year)' name.
     title/year override the stored values (used to preview an IMDb year before writing it).
+    strict=True refuses if a target name is already taken (no ' (2)' suffix).
     Returns (moves, error). moves is a list of dict(kind, old, new, file_id?, root). error is a reason to skip."""
     f = c.execute("SELECT * FROM films WHERE id=?", (fid,)).fetchone()
     if not f: return [], "not found"
@@ -4383,12 +4384,18 @@ def plan_movie_rename(c, fid, title=None, year=None):
         n = 2
         # After a folder move, the current file will already sit at dest_folder/old_basename
         after_folder = _map_under(old, folder_move[0], folder_move[1]) if folder_move else old
-        while ((os.path.exists(new) and os.path.normcase(os.path.abspath(new)) != os.path.normcase(os.path.abspath(after_folder))
-                and os.path.normcase(os.path.abspath(new)) != os.path.normcase(os.path.abspath(old)))
-               or os.path.normcase(os.path.abspath(new)) in taken):
+        collided = ((os.path.exists(new) and os.path.normcase(os.path.abspath(new)) != os.path.normcase(os.path.abspath(after_folder))
+                     and os.path.normcase(os.path.abspath(new)) != os.path.normcase(os.path.abspath(old)))
+                    or os.path.normcase(os.path.abspath(new)) in taken)
+        if collided and strict:
+            return [], f"Name collision: a file already exists: {new}"
+        while collided:
             # If the dest already exists and is not this file, use (2) only for a file in the same film folder
             # that is not an exclusive-folder name collision (those already returned above).
             new = f"{base} ({n}){ext}"; n += 1
+            collided = ((os.path.exists(new) and os.path.normcase(os.path.abspath(new)) != os.path.normcase(os.path.abspath(after_folder))
+                         and os.path.normcase(os.path.abspath(new)) != os.path.normcase(os.path.abspath(old)))
+                        or os.path.normcase(os.path.abspath(new)) in taken)
         taken.add(os.path.normcase(os.path.abspath(new)))
         side = _stem_sidecars(os.path.dirname(old), old_stem, old, dest_folder, os.path.splitext(os.path.basename(new))[0])
         # drop sidecars that would collide
@@ -4420,7 +4427,8 @@ def do_movie_moves(c, moves):
     import csv
     if not moves: return 0, None
     folder_mv = next((m for m in moves if m["kind"] == "folder"), None)
-    done_pairs = []
+    done_pairs = []       # logical (old, new) for the rename log
+    done_physical = []    # actual (src, dst) moved on disk, for rollback
     files_done = 0
     try:
         if folder_mv:
@@ -4429,7 +4437,7 @@ def do_movie_moves(c, moves):
                 return 0, f"Name collision: folder already exists: {new_f}"
             if os.path.normcase(os.path.abspath(old_f)) != os.path.normcase(os.path.abspath(new_f)):
                 os.rename(old_f, new_f)
-                done_pairs.append((old_f, new_f))
+                done_pairs.append((old_f, new_f)); done_physical.append((old_f, new_f))
         def physical(old):
             return _map_under(old, folder_mv["old"], folder_mv["new"]) if folder_mv else old
         for m in moves:
@@ -4446,7 +4454,7 @@ def do_movie_moves(c, moves):
                 import shutil; shutil.move(src, dst)
             else:
                 os.rename(src, dst)
-            done_pairs.append((m["old"], dst))
+            done_pairs.append((m["old"], dst)); done_physical.append((src, dst))
             if m["kind"] == "file" and m.get("file_id"):
                 c.execute("UPDATE files SET path=?, missing=0 WHERE id=?", (dst, m["file_id"]))
                 c.execute("UPDATE OR IGNORE sub_probe SET path=? WHERE path=?", (dst, m["old"]))
@@ -4473,23 +4481,30 @@ def do_movie_moves(c, moves):
                         pass
         return files_done, None
     except OSError as e:
-        # Roll back a folder rename if later file/sidecar steps failed
-        if folder_mv and done_pairs and os.path.normcase(os.path.abspath(done_pairs[0][0])) == os.path.normcase(os.path.abspath(folder_mv["old"])):
+        # Roll back every completed move (files/sidecars first, then the folder) so names stay in sync
+        for src, dst in reversed(done_physical):
             try:
-                if os.path.exists(folder_mv["new"]) and not os.path.exists(folder_mv["old"]):
-                    os.rename(folder_mv["new"], folder_mv["old"])
+                if os.path.exists(dst) and not os.path.exists(src):
+                    os.makedirs(os.path.dirname(src), exist_ok=True)
+                    if os.path.isdir(dst):
+                        import shutil; shutil.move(dst, src)
+                    else:
+                        os.rename(dst, src)
             except OSError:
                 pass
+        try: c.rollback()
+        except Exception: pass
         return 0, str(e)
 
-def rename_movie_file(c, fid, title=None, year=None):
+def rename_movie_file(c, fid, title=None, year=None, strict=False, mkv_explicit=False):
     """Move a movie's folder, video file(s), and same-name sidecars (including .en.srt / .forced.srt) to
-    the standard 'Title (Year)' name. Returns (renamed count, note, mkv result). Never overwrites."""
-    moves, note = plan_movie_rename(c, fid, title=title, year=year)
+    the standard 'Title (Year)' name. Returns (renamed count, note, mkv result). Never overwrites.
+    mkv_explicit=True also writes the MKV title for Classic Porn / adult movies (the batch MKV tool still skips them)."""
+    moves, note = plan_movie_rename(c, fid, title=title, year=year, strict=strict)
     if note: return 0, note, None
     n, err = do_movie_moves(c, moves) if moves else (0, None)
     if err: return n, err, None
-    mkv = movie_mkv_after(c, fid)
+    mkv = movie_mkv_after_explicit(c, fid) if mkv_explicit else movie_mkv_after(c, fid)
     return n, None, mkv
 
 def after_movie_apply(c, fid):
@@ -4499,6 +4514,82 @@ def after_movie_apply(c, fid):
         return note, mkv
     except OSError as e:
         return f"Matched, but the file could not be renamed: {e}", movie_mkv_after(c, fid)
+
+def movie_mkv_after_explicit(c, fid):
+    """Write MKV titles for one movie after an explicit Rename file & folder, including Classic Porn.
+    -> None or dict(status, note). Never raises."""
+    try:
+        if not mkvtag.available(): return None
+        f = c.execute("SELECT * FROM films WHERE id=?", (fid,)).fetchone()
+        if not f or (f["kind"] or "") == "scene" or not (f["title"] or "").strip(): return None
+        mkvtag.ensure_table(c)
+        res = []
+        for x in c.execute("SELECT id, path FROM files WHERE film_id=? AND LOWER(path) LIKE '%.mkv'", (fid,)):
+            if not os.path.isfile(x["path"]): continue
+            d = mkvtag.desired_movie(f)
+            e = dict(file_id=x["id"], path=x["path"], film_id=fid, d=d, sig=mkvtag.signature(d),
+                     known=False, last_title=None, kind="movie")
+            res.append(mkv_write_one(c, e))
+        if not res: return None
+        bad = [m for s, m in res if s != "updated"]
+        return dict(status="failed" if any(s == "failed" for s, _ in res) else ("skipped" if bad else "updated"),
+                    note=("MKV title not written: " + bad[0]) if bad else "MKV title updated")
+    except Exception as ex:
+        try: mkvtag.note(f"failed explicit movie mkv film {fid}: {type(ex).__name__}: {ex}")
+        except Exception: pass
+        return dict(status="failed", note=f"MKV title not written: {type(ex).__name__}")
+
+def _rename_file_moves_ui(c, fid):
+    """Plan a Rename file & folder: (film dict, standard name, ui moves, error-or-None)."""
+    f = c.execute("SELECT id, title, year, kind FROM films WHERE id=?", (fid,)).fetchone()
+    if not f: return None, None, [], "not found"
+    film = dict(id=f["id"], title=f["title"], year=f["year"], kind=f["kind"] or "")
+    if film["kind"] == "scene":
+        raw, err = plan_scene_rename(c, fid)
+        std = scene_file_name(c.execute("SELECT * FROM films WHERE id=?", (fid,)).fetchone()) if not err or raw else None
+        ui = []
+        for m in raw or []:
+            ui.append(dict(kind="file", old=m["old"], new=m["new"]))
+            for a, b in (m.get("sidecars") or []):
+                ui.append(dict(kind="sidecar", old=a, new=b))
+            if m.get("gallery"):
+                ui.append(dict(kind="gallery", old=m["gallery"][0], new=m["gallery"][1]))
+        # strict: refuse a planned name that already exists (scene planner would otherwise use ' (2)')
+        for it in ui:
+            if os.path.exists(it["new"]) and os.path.normcase(os.path.abspath(it["new"])) != os.path.normcase(os.path.abspath(it["old"])):
+                return film, std, [], f"Name collision: already exists: {it['new']}"
+        return film, std, ui, err
+    std = movie_std_name(f["title"], f["year"])
+    raw, err = plan_movie_rename(c, fid, strict=True)
+    return film, std, [dict(kind=m["kind"], old=m["old"], new=m["new"]) for m in (raw or [])], err
+
+@app.post("/api/films/<int:fid>/rename-file")
+def rename_file(fid):
+    """{dry_run}. Preview or apply a rename of this item's folder, video file(s), same-name sidecars
+    (.srt, .nfo, …) and a matching '- GALLERY' folder to the standard name: 'Title (Year)' for movies,
+    the scene scheme for porn scenes. Refuses if a target already exists. dry_run defaults to true."""
+    d = (request.json or {}) if request.is_json else {}
+    c = C()
+    if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone():
+        return jsonify(error="not found"), 404
+    film, std, moves, err = _rename_file_moves_ui(c, fid)
+    if film is None: return jsonify(error="not found"), 404
+    if d.get("dry_run", True):
+        return jsonify(dry_run=True, film=film, standard=std, moves=moves, error=err,
+                       needed=bool(moves) and not err)
+    if err: return jsonify(error=err, film=film, standard=std, moves=moves), 400
+    if not moves:
+        return jsonify(ok=True, film=film, standard=std, moves=[], renamed=0, note="Names already match", mkv=None)
+    try:
+        if film["kind"] == "scene":
+            n, note, mkv = rename_scene_file(c, fid)
+        else:
+            n, note, mkv = rename_movie_file(c, fid, strict=True, mkv_explicit=True)
+    except OSError as e:
+        return jsonify(error=f"The file could not be renamed: {e}", film=film, standard=std, moves=moves), 500
+    if note:
+        return jsonify(error=note, film=film, standard=std, moves=moves, renamed=n, mkv=mkv), 500
+    return jsonify(ok=True, film=film, standard=std, moves=moves, renamed=n, mkv=mkv, path=(moves[-1]["new"] if moves else None))
 
 
 # ---------- MKV container titles (mkvtag.py, optional MKVToolNix): hard-matched scenes + regular movie .mkv ----------
