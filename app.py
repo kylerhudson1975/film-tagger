@@ -1324,7 +1324,7 @@ import upgrade as upgrademod
 def upgrade_file(fid):
     """{file_id (or old_path), path, move, dry_run}. dry_run (or check) only compares the old and new file and says what would happen.
     Otherwise: (move the new file into the old one's folder,) repoint the file record, refresh resolution / size /
-    fingerprint / runtime, send the old file to the Recycle Bin. Sidecar subtitles are listed, not renamed."""
+    fingerprint / runtime, then permanently delete the old video file. Sidecar subtitles and NFO files are listed, not renamed."""
     d = (request.json or {}) if request.is_json else {}
     c = C()
     if d.get("file_id") in (None, "") and d.get("old_path"):  # the page names the file to replace by its path
@@ -1344,7 +1344,7 @@ def upgrade_file(fid):
 
 @app.post("/api/films/<int:fid>/upgrade-file/subtitles")
 def upgrade_file_subtitles(fid):
-    """{file_id, old_path, paths}: rename the confirmed subtitle files named after the replaced file to match the new one."""
+    """{file_id, old_path, paths}: rename the confirmed sidecar files (subtitles, NFO) named after the replaced file to match the new one."""
     d = (request.json or {}) if request.is_json else {}
     c = C()
     try: fl = int(d.get("file_id"))

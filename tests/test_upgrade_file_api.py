@@ -1,6 +1,6 @@
 """Upgrade file through the app: POST /api/films/<id>/upgrade-file is a dry run unless dry_run is false; the real run
-keeps the item and repoints its file; /upgrade-file/subtitles renames only the confirmed subtitle files. The Recycle Bin
-is faked (nothing is deleted for real). Temp folders only. Run: python tests/test_upgrade_file_api.py"""
+keeps the item and repoints its file, then permanently deletes the old video; /upgrade-file/subtitles renames only the
+confirmed sidecar files. Temp folders only. Run: python tests/test_upgrade_file_api.py"""
 import os, sys, struct, tempfile
 d = tempfile.mkdtemp(); os.environ["FILMTAGGER_DB"] = os.path.join(d, "films.db")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -18,19 +18,18 @@ root = tempfile.mkdtemp(); outside = tempfile.mkdtemp()
 c = db.connect(); db.set_setting(c, "roots", [root]); c.commit()
 old = mp4(os.path.join(root, "Film (1999)", "Film (1999).mp4"), 1280, 720, 5400)
 sub = os.path.join(root, "Film (1999)", "Film (1999).srt"); open(sub, "w").write("1\n")
+nfo = os.path.join(root, "Film (1999)", "Film (1999).nfo"); open(nfo, "w").write("<movie/>")
 db.scan(c, [root]); fid, file_id = c.execute("SELECT film_id, id FROM files").fetchone()
 c.execute("UPDATE films SET watched=1, notes='keep me' WHERE id=?", (fid,)); c.commit()
 new = mp4(os.path.join(outside, "Film (1999) 1080p.mp4"), 1920, 1080, 5400, pad=4000)
-binned = []
-upgrade.recycle_problem = lambda p: None
-upgrade.recycle = lambda p: (binned.append(p), os.remove(p))[0]
 u = f"/api/films/{fid}/upgrade-file"
 # dry run (also the default): compare only
 for body in ({"path": new}, {"path": new, "dry_run": True, "file_id": file_id}):
     r = cl.post(u, json=body); assert r.status_code == 200, r.json
     j = r.json; assert j["dry_run"] and j["old"]["resolution"] == "720p" and j["new"]["resolution"] == "1080p" and not j["inside_library"]
-    assert j["move_possible"] and j["summary"] == "Upgraded 720p → 1080p" and j["recycle"]["possible"]
-assert os.path.exists(old) and os.path.exists(new) and not binned and c.execute("SELECT path FROM files").fetchone()[0] == old
+    assert j["move_possible"] and j["summary"] == "Upgraded 720p → 1080p" and j["delete"]["permanent"]
+    assert {s["path"] for s in j["sidecars"]} == {sub, nfo}
+assert os.path.exists(old) and os.path.exists(new) and c.execute("SELECT path FROM files").fetchone()[0] == old
 assert cl.post(u, json={"path": new, "old_path": old.upper() if os.name == "nt" else old}).json["file_id"] == file_id
 assert cl.post(u, json={"path": new, "old_path": os.path.join(root, "other.mkv")}).status_code == 400
 assert cl.post(u, json={"path": os.path.join(outside, "missing.mkv")}).status_code == 400
@@ -38,13 +37,15 @@ assert cl.post("/api/films/99999/upgrade-file", json={"path": new}).status_code 
 # real run, moved into the old file's folder
 r = cl.post(u, json={"path": new, "file_id": file_id, "move": True, "dry_run": False}); assert r.status_code == 200, r.json
 j = r.json; target = os.path.join(root, "Film (1999)", "Film (1999) 1080p.mp4")
-assert j["ok"] and j["summary"] == "Upgraded 720p → 1080p" and j["path"] == target and j["recycled"] and binned == [old]
+assert j["ok"] and j["summary"] == "Upgraded 720p → 1080p" and j["path"] == target and j["deleted"]
+assert not os.path.exists(old) and os.path.exists(target) and os.path.exists(sub) and os.path.exists(nfo)
 f = cl.get(f"/api/films/{fid}").json
 assert f["id"] == fid and f["files"][0]["path"] == target and f["resolution"] == "1080p" and f["watched"] == 1 and f["notes"] == "keep me"
-assert [s["path"] for s in j["sidecars"]] == [sub] and os.path.exists(sub)
-# subtitles only on request
-r = cl.post(u + "/subtitles", json={"file_id": file_id, "old_path": old, "paths": [sub]}); assert r.status_code == 200 and not r.json["errors"], r.json
+assert {s["path"] for s in j["sidecars"]} == {sub, nfo}
+# sidecars only on request
+r = cl.post(u + "/subtitles", json={"file_id": file_id, "old_path": old, "paths": [sub, nfo]}); assert r.status_code == 200 and not r.json["errors"], r.json
 assert not os.path.exists(sub) and os.path.exists(os.path.join(root, "Film (1999)", "Film (1999) 1080p.srt"))
+assert not os.path.exists(nfo) and os.path.exists(os.path.join(root, "Film (1999)", "Film (1999) 1080p.nfo"))
 assert cl.post(u + "/subtitles", json={"file_id": "x"}).status_code == 400
 # rescan: no duplicate
 assert db.scan(db.connect(), [root])["added"] == 0 and db.connect().execute("SELECT COUNT(*) FROM films").fetchone()[0] == 1
