@@ -187,5 +187,71 @@ class FullCastUi(unittest.TestCase):
             ctx.close()
 
 
+
+    def test_hover_shows_saldana_as_gamora(self):
+        names = [f"Lead {i:02d}" for i in range(16)] + ["Zoe Saldaña", "Angela Bassett"]
+        roles = {f"Lead {i:02d}": f"Hero {i:02d}" for i in range(16)}
+        roles["Zoe Saldaña"] = "Gamora"
+        roles["Angela Bassett"] = "Ramonda"
+        ctx, page = self._page(22)
+        try:
+            page.evaluate(
+                """(args) => {
+                  const FILM = {cast_: args.names.join(', '), cast_roles: args.roles};
+                  document.getElementById('castMount').innerHTML = peopleField(FILM, 'cast_', 'cast');
+                }""",
+                {"names": names, "roles": roles},
+            )
+            info = page.evaluate(
+                """() => {
+                  const links = [...document.querySelectorAll('#pv_cast_ a')];
+                  const zoePrev = links.find(a => a.textContent.includes('Zoe'));
+                  // She's 11th, so she should not be a preview chip; only Show all.
+                  return {
+                    previewTips: links.filter(a => a.id !== 'castShowAll').map(a => [a.textContent.trim(), a.getAttribute('data-tip'), a.getAttribute('title')]),
+                    zoeInPreview: !!(zoePrev && zoePrev.id !== 'castShowAll'),
+                    btn: (document.getElementById('castShowAll')||{}).textContent,
+                  };
+                }"""
+            )
+            self.assertFalse(info["zoeInPreview"])
+            self.assertTrue((info["btn"] or "").startswith("Show all"))
+            # Every preview name that has a role should have a hover tip
+            for name, tip, title in info["previewTips"]:
+                if name.startswith("Lead"):
+                    self.assertEqual(tip, f"as Hero {name[-2:]}")
+                    self.assertEqual(title, tip)
+            page.click("#castShowAll")
+            shown = page.evaluate(
+                """() => {
+                  const row = [...document.querySelectorAll('#castAllList .cast-all-row')]
+                    .find(r => r.textContent.includes('Zoe'));
+                  const a = row && row.querySelector('a');
+                  return {
+                    text: row && row.textContent.trim(),
+                    tip: a && a.getAttribute('data-tip'),
+                    title: a && a.getAttribute('title'),
+                    cls: a && a.className,
+                  };
+                }"""
+            )
+            self.assertIn("Zoe Saldaña", shown["text"] or "")
+            self.assertIn("as Gamora", shown["text"] or "")
+            self.assertEqual(shown["tip"], "as Gamora")
+            self.assertEqual(shown["title"], "as Gamora")
+            self.assertIn("cast-tip", shown["cls"] or "")
+            # Accent-insensitive: roles keyed without the tilde still tip the accented display name
+            page.evaluate(
+                """() => {
+                  const FILM = {cast_: 'Zoe Saldaña', cast_roles: {'Zoe Saldana': 'Gamora'}};
+                  document.getElementById('castMount').innerHTML = peopleField(FILM, 'cast_', 'cast');
+                }"""
+            )
+            tip = page.evaluate("() => (document.querySelector('#pv_cast_ a')||{}).getAttribute('data-tip')")
+            self.assertEqual(tip, "as Gamora")
+        finally:
+            ctx.close()
+
+
 if __name__ == "__main__":
     unittest.main()

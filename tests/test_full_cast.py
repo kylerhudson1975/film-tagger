@@ -185,5 +185,74 @@ class FullCast(unittest.TestCase):
         self.assertNotIn(sid, pending)
 
 
+
+    def test_fill_missing_roles_adds_saldana_gamora(self):
+        leads = [{"id": i + 1, "name": f"Lead {i:02d}", "character": f"Hero {i:02d}", "order": i} for i in range(10)]
+        leads.append({"id": 200, "name": "Zoe Saldaña", "character": "Gamora", "order": 10})
+        cred = {"cast": leads, "crew": []}
+        names = [x["name"] for x in leads]
+        stale = {x["name"]: x["character"] for x in leads[:10]}
+        c = db.connect()
+        c.execute("UPDATE films SET cast_=?, cast_roles=?, tmdb_id=?, tmdb_kind=?, cast_full_checked=1 WHERE id=?",
+                  (", ".join(names), json.dumps(stale), 299534, "movie", self.fid))
+        c.commit()
+        got = A.fill_missing_cast_roles(c, self.fid, cred, names=", ".join(names),
+                                        cur_roles=stale, edited=set())
+        self.assertIsInstance(got, dict)
+        self.assertEqual(got["Zoe Saldaña"], "Gamora")
+        # Existing characters stay put
+        self.assertEqual(got["Lead 00"], "Hero 00")
+        # Accented lookup works even if the stored key lacks the tilde
+        got2 = A.merged_roles_from_credits(c, cred, ["Zoe Saldana"], {})
+        self.assertEqual(got2.get("Zoe Saldana"), "Gamora")
+        c.close()
+
+    def test_fill_missing_roles_respects_hand_lock(self):
+        cred = {"cast": [{"id": 1, "name": "Zoe Saldaña", "character": "Gamora", "order": 0}], "crew": []}
+        c = db.connect()
+        locked = {"Zoe Saldaña": "My Character"}
+        c.execute("UPDATE films SET cast_=?, cast_roles=?, edited_fields=?, tmdb_id=?, cast_full_checked=1 WHERE id=?",
+                  ("Zoe Saldaña", json.dumps(locked), json.dumps(["cast_roles"]), 299534, self.fid))
+        c.commit()
+        got = A.fill_missing_cast_roles(c, self.fid, cred)
+        self.assertIs(got, False)
+        row = c.execute("SELECT cast_roles FROM films WHERE id=?", (self.fid,)).fetchone()
+        c.close()
+        self.assertEqual(json.loads(row["cast_roles"]), locked)
+
+    def test_job_repairs_already_checked_stale_roles(self):
+        leads = [{"id": i + 1, "name": f"Lead {i:02d}", "character": f"Hero {i:02d}", "order": i} for i in range(10)]
+        leads.append({"id": 200, "name": "Zoe Saldaña", "character": "Gamora", "order": 10})
+        cred = {"cast": leads, "crew": []}
+        names = ", ".join(x["name"] for x in leads)
+        stale = {x["name"]: x["character"] for x in leads[:10]}
+        c = db.connect()
+        fid = c.execute(
+            "INSERT INTO films(title, year, tmdb_id, tmdb_kind, cast_, cast_roles, cast_full_checked, added_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,1,?,?)",
+            ("Avengers: Endgame", 2019, 299534, "movie", names, json.dumps(stale), time.time(), time.time())
+        ).lastrowid
+        c.execute("INSERT INTO files(film_id, path, size) VALUES(?,?,?)", (fid, os.path.join(TMP, "endgame.mkv"), 20))
+        # Don't re-process other leftover rows in this shared temp DB.
+        c.execute("UPDATE films SET cast_full_checked=1 WHERE id!=?", (fid,))
+        c.execute("DELETE FROM settings WHERE key=?", ("fullcast_roles_repair_done",))
+        c.commit(); c.close()
+
+        payload = movie(299534, "Avengers: Endgame", 2019, cred)
+        orig = A.tmdb_get
+        A.tmdb_get = lambda key, tid, kind="movie", append=None, **p: payload
+        try:
+            A.FCJ.update(cancel=False, error=None)
+            A.run_fullcast_job("test", wait=0, tmdb_gap=0.05, sync=True)
+        finally:
+            A.tmdb_get = orig
+        self.assertIsNone(A.FCJ.get("error"), A.FCJ.get("error"))
+        self.assertGreaterEqual(A.FCJ.get("roles_filled") or 0, 1)
+        f = self._row(fid)
+        self.assertEqual(f["cast_"], names)
+        self.assertEqual(f["cast_roles"]["Zoe Saldaña"], "Gamora")
+        self.assertEqual(f["cast_roles"]["Lead 00"], "Hero 00")
+
+
 if __name__ == "__main__":
     unittest.main()
