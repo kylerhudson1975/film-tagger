@@ -10,7 +10,7 @@ c = db.connect(); db.set_setting(c, "tpdb_key", "t"); db.set_setting(c, "scene_r
 c.execute("INSERT INTO films(id,title,kind,cast_,release_date) VALUES(1,'Owned','scene','Casey Star','2020-01-01')")
 c.commit()
 
-N, PER = 250, 100
+N, PER = 250, 25
 calls = []
 # page 2 fails twice (IncompleteRead), then succeeds
 left = {2: 2}
@@ -22,12 +22,13 @@ def tp(path, tok, **k):
         return {"data": [], "meta": {"total": 0, "last_page": 0, "current_page": 1}}
     if path.endswith("/scenes"):
         p = k.get("page", 1); calls.append(p)
+        pp = int(k.get("per_page") or PER)
         if left.get(p, 0) > 0:
             left[p] -= 1
             raise http.client.IncompleteRead(b"partial")
-        ids = range((p - 1) * PER, min(p * PER, N))
+        ids = range((p - 1) * pp, min(p * pp, N))
         return {"data": [{"id": f"s{i:04d}", "title": f"Scene {i}", "date": "2020-01-01", "site": {"name": "S"}} for i in ids],
-                "meta": {"total": N, "last_page": (N + PER - 1) // PER, "current_page": p}}
+                "meta": {"total": N, "last_page": (N + pp - 1) // pp, "current_page": p, "per_page": pp}}
     return {"data": {"id": "cs", "name": "Casey Star", "aliases": [], "extras": {}}}
 
 tpdb.call_retry = tp
@@ -60,18 +61,19 @@ def boom(path, tok, **k):
         return {"data": [], "meta": {"total": 0, "last_page": 0, "current_page": 1}}
     if path.endswith("/scenes"):
         p = k.get("page", 1); calls.append(p)
+        pp = int(k.get("per_page") or PER)
         if p == 2:
             raise http.client.IncompleteRead(b"partial")
-        ids = range((p - 1) * PER, min(p * PER, N))
+        ids = range((p - 1) * pp, min(p * pp, N))
         return {"data": [{"id": f"t{i:04d}", "title": f"Scene {i}", "date": "2020-01-01", "site": {"name": "S"}} for i in ids],
-                "meta": {"total": N, "last_page": (N + PER - 1) // PER, "current_page": p}}
+                "meta": {"total": N, "last_page": (N + pp - 1) // pp, "current_page": p, "per_page": pp}}
     return {"data": {"id": "cs", "name": "Casey Star", "aliases": [], "extras": {}}}
 tpdb.call_retry = boom
 j = cl.get(f"/api/person/{pid}?refresh=1").json
 j = wait(lambda x: x.get("scenes_error") and not x.get("scenes_loading"))
 assert j["scenes_error"] == "IncompleteRead", j["scenes_error"]
 sc = [x for x in j["scenes"] if not x.get("film_id")]
-assert len(sc) == 100, len(sc)
+assert len(sc) == PER, len(sc)
 n_calls = len(calls)
 for _ in range(6):
     j2 = cl.get(f"/api/person/{pid}").json

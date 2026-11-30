@@ -130,14 +130,14 @@ def _norm_combined_credit(x, typ="cast"):
         rec["job"] = x.get("job")
         rec["department"] = x.get("department")
     return rec
-TPDB_MAX_PAGES = 200  # 100 scenes per page (20,000 scenes)
+TPDB_MAX_PAGES = 400  # 25 scenes per page (ThePornDB's 10,000-result window)
 TPDB_NONE = "-"  # tpdb_performer_id value meaning "searched ThePornDB, nothing found"
 # Page-fetch policy: a single timeout never ends the catalogue load. Tests may tighten these.
 TPDB_PAGE_TRIES = 8
 TPDB_PAGE_ROUNDS = 5  # extra whole-page re-queues after the per-page tries are exhausted
 TPDB_PAGE_SLEEP = True
-# Movie pages at per_page=100 can be several megabytes; fetching several at once times out.
-TPDB_MOVIE_PER_PAGE = 40
+# Movie pages used to allow per_page=40–100; ThePornDB now 422s above 25.
+TPDB_MOVIE_PER_PAGE = 25
 TPDB_MOVIE_TIMEOUT = 80
 TPDB_MOVIE_WORKERS = 1
 
@@ -712,7 +712,7 @@ def init(app, tmdb, posters_dir):
             if TPDB_SEM.acquire(timeout=3):
                 return True
             st.update(beat=time.time())
-    def _tpdb_catalogue_page(tok, perf_id, kind, page, st, gen, pid, per_page=100, priority=True, timeout=40):
+    def _tpdb_catalogue_page(tok, perf_id, kind, page, st, gen, pid, per_page=25, priority=True, timeout=40):
         """Fetch one /performers/{id}/scenes or /movies page. Timeouts and other transient errors are retried
         with backoff; a single failed page is re-queued by the caller and does not end the load."""
         import tpdb as tpdbmod
@@ -739,7 +739,7 @@ def init(app, tmdb, posters_dir):
                     retryable, delay = True, min(15, float(ra) if ra and str(ra).replace(".", "").isdigit() else 2 * (i + 1))
                 elif e.code in (500, 502, 503, 504) and i < tries - 1:
                     retryable, delay = True, min(12, 2 * (i + 1))
-                elif e.code in (401, 403, 404):
+                elif e.code in (401, 403, 404, 422):
                     retryable, delay = False, 0
                 else:
                     retryable, delay = (i < tries - 1), min(12, 2 * (i + 1))
@@ -755,7 +755,7 @@ def init(app, tmdb, posters_dir):
             st.update(beat=time.time())
             _tpdb_sleep(delay)
         raise last
-    def _tpdb_scene_page(tok, perf_id, page, st, gen, pid, per_page=100, priority=True):
+    def _tpdb_scene_page(tok, perf_id, page, st, gen, pid, per_page=25, priority=True):
         """Back-compat wrapper used by tests that patch this name; fetches a scenes page."""
         return _tpdb_catalogue_page(tok, perf_id, "scenes", page, st, gen, pid, per_page=per_page, priority=priority)
     def _abandon_stale_load(pid):
@@ -888,7 +888,9 @@ def init(app, tmdb, posters_dir):
             last_page = {"scenes": None, "movies": None}
             next_need = {"scenes": 1, "movies": 1}
             movies_known = False
-            page_size = {"scenes": 100, "movies": int(TPDB_MOVIE_PER_PAGE)}
+            import tpdb as tpdbmod
+            pp = int(getattr(tpdbmod, "TPDB_MAX_PER_PAGE", 25) or 25)
+            page_size = {"scenes": pp, "movies": min(int(TPDB_MOVIE_PER_PAGE), pp)}
             page_timeout = {"scenes": 40, "movies": int(TPDB_MOVIE_TIMEOUT)}
             kind_workers = {"scenes": TPDB_WORKERS, "movies": max(1, int(TPDB_MOVIE_WORKERS))}
             if priority:
@@ -984,6 +986,27 @@ def init(app, tmdb, posters_dir):
                     new = [x for x in d if str(x.get("id") or "") not in seen]
                     seen.update(str(x.get("id") or "") for x in d if x.get("id") is not None)
                     allsc.extend(new)
+                    # /performers/{id}/movies currently returns the same Scene list as /scenes
+                    # (type=Scene, same total). Counting it again would double the total and
+                    # leave the load "incomplete" if any of those ids were still missing.
+                    if kind == "movies" and d:
+                        types = {(str(x.get("type") or "").lower()) for x in d}
+                        same_total = (kind_total.get("scenes") is not None and tot is not None
+                                      and int(tot) == int(kind_total["scenes"]))
+                        if (not new) or (types <= {"scene", ""} and same_total):
+                            # Cached rows from an earlier movies crawl may still be tagged
+                            # kind=movie; retag them or the final close check stays incomplete.
+                            for x in allsc:
+                                if x.get("kind") == "movie" and str(x.get("type") or "").lower() in ("scene", ""):
+                                    x["kind"] = "scene"
+                            kind_total["movies"] = 0
+                            last_page["movies"] = page_no
+                            nonlocal_movies()
+                            st["total"] = _combined_total()
+                            st["pages"] = _combined_pages()
+                            st.update(done=len(allsc), page=page_no, beat=time.time())
+                            save(False)
+                            return True
                     if tot is not None:
                         kind_total[kind] = int(tot)
                         if kind == "movies":
@@ -1041,8 +1064,11 @@ def init(app, tmdb, posters_dir):
                                     kind_total["movies"] = 0; last_page["movies"] = 0; movies_known = True
                                     st.update(total=_combined_total(), pages=_combined_pages(), beat=time.time())
                                     return True, None
-                                if e.code in (401, 403, 404) and kind_total[kind] is not None and page > (last_page[kind] or 0):
-                                    last_page[kind] = page - 1
+                                if e.code in (401, 403, 404, 422) and (
+                                    (kind_total[kind] is not None and page > (last_page[kind] or 0))
+                                    or (last_page[kind] is not None and page > int(last_page[kind] or 0))
+                                ):
+                                    last_page[kind] = min(page - 1, int(last_page[kind] or page - 1))
                                     break
                                 # retryable failures bubble; re-try this first page in a later round
                                 return False, e
@@ -1090,7 +1116,7 @@ def init(app, tmdb, posters_dir):
                                     return False, None
                                 n, r, err = fut.result()
                                 if err is not None:
-                                    if isinstance(err, urllib.error.HTTPError) and err.code in (401, 403, 404) and (
+                                    if isinstance(err, urllib.error.HTTPError) and err.code in (401, 403, 404, 422) and (
                                         (kind_total[kind] is not None and sum(1 for x in allsc if (_tpdb_kind_name(x) == "movie") == (kind == "movies")) >= int(kind_total[kind])) or
                                         (last_page[kind] and n > int(last_page[kind]))
                                     ):

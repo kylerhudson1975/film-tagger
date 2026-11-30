@@ -141,11 +141,63 @@ def parse_id(v):
     if re.fullmatch(r"[A-Za-z0-9\-_]+", s): return s
     raise ValueError(f"Not a ThePornDB scene id or URL: {s}")
 
+# ThePornDB validates per_page and answers HTTP 422 when it is above this (currently 25).
+TPDB_MAX_PER_PAGE = 25
+TPDB_RESULT_WINDOW = 10000  # unfiltered /scenes stops here; performer catalogues may be smaller
+
+
+def cap_per_page(n, cap=None):
+    """Clamp a per_page value to ThePornDB's allowed range."""
+    cap = int(cap or TPDB_MAX_PER_PAGE)
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = cap
+    return max(1, min(n, cap))
+
+
+def per_page_limit_from_422(body):
+    """Parse 'The per page field must not be greater than N' from a 422 body, or None."""
+    if body is None:
+        return None
+    if isinstance(body, (bytes, bytearray)):
+        text = body.decode("utf-8", "replace")
+    else:
+        text = str(body)
+    try:
+        j = json.loads(text)
+        errs = (j.get("errors") or {}).get("per_page") or []
+        text = " ".join([j.get("message") or ""] + [str(x) for x in errs])
+    except Exception:
+        pass
+    m = re.search(r"greater than\s+(\d+)", text, re.I)
+    return int(m.group(1)) if m else None
+
+
 def call(path, token, **params):
     timeout = params.pop("timeout", 25)
-    url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "FilmTagger"})
-    with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read())
+    retried_limit = False
+    while True:
+        if "per_page" in params:
+            params["per_page"] = cap_per_page(params["per_page"])
+        url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "FilmTagger"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            body = e.read() if e.fp else b""
+            if (not retried_limit) and e.code == 422 and "per_page" in params:
+                lim = per_page_limit_from_422(body)
+                if lim and int(params.get("per_page") or 0) > lim:
+                    global TPDB_MAX_PER_PAGE
+                    TPDB_MAX_PER_PAGE = max(1, int(lim))
+                    params["per_page"] = cap_per_page(params["per_page"], lim)
+                    retried_limit = True
+                    continue
+            err = urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs, None)
+            err.tpdb_body = body
+            raise err
 
 def get_scene(token, sid): return call(f"/scenes/{urllib.parse.quote(str(sid))}", token).get("data") or {}
 

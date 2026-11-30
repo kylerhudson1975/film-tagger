@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS studio_catalog(key TEXT PRIMARY KEY, src TEXT, items_
 """
 TMDB_IMG = "https://image.tmdb.org/t/p/w185"
 TMDB_PAGES = 50       # discover: 20 per page -> the first 1,000 titles of a catalog are listed (the total is always exact)
-TPDB_PAGES = 10       # ThePornDB: 100 per page
+TPDB_PAGES = 400      # ThePornDB: 25 per page, 10,000-result window
 CATALOG_DAYS = 30
 TMDB_GAP = 0.3        # seconds between TMDB requests (well under TMDB's limit)
 # Offline fallback for country names / flags (TMDB's configuration/countries list replaces it once fetched).
@@ -322,7 +322,7 @@ def init(app, tmdb, build_query):
                 elif row is not None and row["tpdb_site_id"] and scene_only and token:
                     src = "tpdb"; page = 1
                     while page <= TPDB_PAGES:
-                        d = tpdbmod.call_retry("/scenes", token, site_id=row["tpdb_site_id"], per_page=100, page=page)
+                        d = tpdbmod.call_retry("/scenes", token, site_id=row["tpdb_site_id"], per_page=int(getattr(tpdbmod, "TPDB_MAX_PER_PAGE", 25) or 25), page=page)
                         meta = d.get("meta") or {}; total = meta.get("total"); st.update(total=total or 0)
                         for sc in d.get("data") or []:
                             b = tpdbmod.brief(sc)
