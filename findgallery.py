@@ -604,8 +604,10 @@ def parse_posts(page):
 
 def set_links(url):
     """(main links, alternate links) for a thread/post URL: the first image post (or the linked post) is the set;
-    a later post with the same number of images is the same set uploaded again (thread 7285707: 75 + 75), used only to
-    fill photos that fail in the main one, by position. ([], []) when the page can't be read."""
+    another post with the same number of images is the same set uploaded again (thread 7285707: 75 + 75; thread
+    7872860: 103 imx.to then 103 vipr.im), used only to fill photos that fail in the main one, by position,
+    whether that other post is earlier or later. Search hits often point at the later re-upload. ([], []) when
+    the page can't be read."""
     m = re.match(r"(https://vipergirls\.to/threads/\d+)(?:\?p=(\d+))?", url or "")
     if not m: return [], []
     try: posts = parse_posts(http(m.group(1) + (f"?p={m.group(2)}" if m.group(2) else "")))
@@ -617,9 +619,14 @@ def set_links(url):
     host = lambda u: urllib.parse.urlsplit(u).hostname or ""
     hosts = [host(u) for u in main]; top = max(set(hosts), key=hosts.count)
     mains = [u for u in main if host(u) == top]
-    other = next((l for pid, l in posts[i + 1:] if len(l) >= len(mains) and sum(host(u) == host(l[0]) for u in l) == len(mains)), None)
+    def alt_urls(l):
+        if not l: return []
+        h0 = max(set(host(u) for u in l), key=lambda h: sum(host(u) == h for u in l))
+        oth = [u for u in l if host(u) == h0]
+        return oth if len(oth) >= len(mains) else []
+    other = next((alt_urls(l) for j, (_pid, l) in enumerate(posts) if j != i and alt_urls(l)), None)
     if not other: return main, []
-    oth = [u for u in other if host(u) == host(other[0])]; it = iter(oth)
+    it = iter(other)
     alt = [next(it) if host(u) == top else "" for u in main]  # same position in the set; "" = no counterpart
     return main, alt
 
@@ -828,11 +835,18 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
                     log_w = globals()["log"]; log_w.warning("Find Gallery: folder check skipped: %s", type(e).__name__)
                     continue
                 if DL["files"] == 0 and missing_count(log_path) >= DEAD_SET_N:  # dead set: stop early
-                    kill_tree(p); DL["error"] = MISSING_MSG; break
+                    kill_tree(p)
+                    # another post may still have the photos (don't call this "deleted" until that upload is tried)
+                    if not (str(u).startswith("&") and not str(u).startswith("&&") and LK.get("alt") and any(LK["alt"])):
+                        DL["error"] = MISSING_MSG
+                    break
                 if DL["files"] == 0 and cf_count(log_path) >= DEAD_SET_N:  # Cloudflare: stop, do not keep retrying
                     kill_tree(p); DL["error"] = cf_msg((cf_hosts_in_log(log_path) or ["the image host"])[0]); break
                 if DL["files"] >= DEAD_SET_N and ph >= DL["files"]:  # only placeholder images so far
-                    kill_tree(p); DL["error"] = MISSING_MSG; break
+                    kill_tree(p)
+                    if not (str(u).startswith("&") and not str(u).startswith("&&") and LK.get("alt") and any(LK["alt"])):
+                        DL["error"] = MISSING_MSG
+                    break
                 if DL["files"] == 0 and not str(u).startswith(("@", "&")) and dns_failed_hosts(log_path):  # dead host: stop, skip it
                     kill_tree(p); DL["dead"] = dns_failed_hosts(log_path); break
                 if time.time() - DL["started_at"] > timeout: kill_tree(p); DL["error"] = "timed out"; break
@@ -846,6 +860,15 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
                 src = LK["alt"] if u.startswith("&&") else LK["main"]
                 before = len(LK["todo"])
                 bad = set(read_lines(err)); LK["todo"] = [i for i in LK["todo"] if src[i] in bad or not src[i]]
+                # This host served only deleted placeholders: those are not keepers. Try the thread's other
+                # upload when there is one, and only then say the gallery was deleted.
+                if count_files(dest) and len(placeholders(dest)) >= count_files(dest):
+                    cleanup(dest)
+                    LK["todo"] = list(range(len(LK["main"])))
+                    if LK["alt"] and any(LK["alt"]) and not u.startswith("&&"):
+                        DL["last_msg"] = "This host's images are gone; trying the thread's other upload"
+                        tries.insert(k + 1, "&&"); continue
+                    DL["error"] = MISSING_MSG; break
                 stuck = LK.get("passes_done", 0) > 1 and len(LK["todo"]) == before  # a slow retry got nothing back
                 if not LK["todo"]: break
                 if count_files(dest) == 0 and not u.startswith("&&"):  # nothing at all from the links: old way

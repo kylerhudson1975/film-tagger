@@ -535,10 +535,58 @@ def test_parse_posts_and_set_links(monkeypatch):
     assert fg.parse_posts(page) == [("1", ["https://vipr.im/a", "https://vipr.im/b"]), ("3", ["https://vipr.im/c", "https://vipr.im/d"])]
     monkeypatch.setattr(fg, "set_links", REAL_SET_LINKS); monkeypatch.setattr(fg, "http", lambda url, data=None, timeout=None: page)
     assert fg.set_links("https://vipergirls.to/threads/7") == (["https://vipr.im/a", "https://vipr.im/b"], ["https://vipr.im/c", "https://vipr.im/d"])
-    assert fg.set_links("https://vipergirls.to/threads/7?p=3#post3") == (["https://vipr.im/c", "https://vipr.im/d"], [])
+    # a search hit on the later re-upload still keeps the earlier post as the alternate
+    assert fg.set_links("https://vipergirls.to/threads/7?p=3#post3") == (["https://vipr.im/c", "https://vipr.im/d"], ["https://vipr.im/a", "https://vipr.im/b"])
     page2 = _post(1, ["https://imgbox.com/cover", "https://vipr.im/a", "https://vipr.im/b"]) + _post(2, ["https://vipr.im/c", "https://vipr.im/d"])
     monkeypatch.setattr(fg, "http", lambda url, data=None, timeout=None: page2)
     assert fg.set_links("https://vipergirls.to/threads/7")[1] == ["", "https://vipr.im/c", "https://vipr.im/d"]
+    # starting on the second post of a mixed first post (cover + set) still finds the set photos as the alt
+    assert fg.set_links("https://vipergirls.to/threads/7?p=2#post2") == (
+        ["https://vipr.im/c", "https://vipr.im/d"],
+        ["https://vipr.im/a", "https://vipr.im/b"],
+    )
+
+def test_set_links_earlier_reupload_is_alt(monkeypatch):
+    """Thread 7872860: first post is imx.to, second is vipr.im. A Download from the later post must still
+    keep the live imx.to set as the alternate."""
+    page = _post(1, ["https://imx.to/i/a", "https://imx.to/i/b"]) + _post(3, ["https://vipr.im/c", "https://vipr.im/d"])
+    monkeypatch.setattr(fg, "set_links", REAL_SET_LINKS)
+    monkeypatch.setattr(fg, "http", lambda url, data=None, timeout=None: page)
+    assert fg.set_links("https://vipergirls.to/threads/7872860?p=3#post3") == (
+        ["https://vipr.im/c", "https://vipr.im/d"],
+        ["https://imx.to/i/a", "https://imx.to/i/b"],
+    )
+    assert fg.set_links("https://vipergirls.to/threads/7872860") == (
+        ["https://imx.to/i/a", "https://imx.to/i/b"],
+        ["https://vipr.im/c", "https://vipr.im/d"],
+    )
+
+def test_dead_main_host_uses_other_upload(monkeypatch, tmp_path):
+    """When the matched post's host serves only deleted placeholders, use the thread's other upload
+    instead of telling the user the gallery was deleted."""
+    main = [f"https://i6.vipr.im/i/1/{i}.jpg" for i in range(12)]
+    alt = [f"https://image.imx.to/u/i/2023/02/22/{i}.jpg" for i in range(12)]
+    monkeypatch.setattr(fg, "set_links", lambda url: (main, alt))
+    script = (
+        "import sys,os\n"
+        "a=sys.argv; d=a[a.index('-D')+1]; e=a[a.index('-e')+1]; urls=open(a[a.index('-i')+1]).read().split()\n"
+        "os.makedirs(d, exist_ok=True)\n"
+        "for u in urls:\n"
+        "    name=u.rsplit('/',1)[1]\n"
+        "    if 'vipr.im' in u: open(os.path.join(d,name),'wb').write(b'\\x01'*8183)\n"
+        "    else: open(os.path.join(d,name),'wb').write(bytes([int(name.split('.')[0])+1])*20000)\n"
+        "open(e,'w').write('')\nsys.exit(0)\n"
+    )
+    runs = []
+    def lc(path, dest, err, slow=False, **kw):
+        runs.append(open(path).read().split())
+        return [sys.executable, "-c", script, "-D", dest, "-e", err, "-i", path]
+    monkeypatch.setattr(fg, "links_cmd", lc)
+    dest = tmp_path / "g"
+    fg.run_download("https://vipergirls.to/threads/7872860?p=3#post3", str(dest), timeout=60)
+    assert len(runs) == 2, runs
+    assert all("vipr.im" in u for u in runs[0]) and all("imx.to" in u for u in runs[1])
+    assert fg.DL["files"] == 12 and not fg.DL["error"]
 
 def test_link_mode_retries_only_failed(monkeypatch, tmp_path):
     main = [f"https://vipr.im/m{i}" for i in range(75)]; alt = [f"https://vipr.im/a{i}" for i in range(75)]
