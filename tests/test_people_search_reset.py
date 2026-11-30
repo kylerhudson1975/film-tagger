@@ -13,15 +13,15 @@ def _fn(name):
     j = HTML.find("\nfunction ", i + 1)
     k = HTML.find("\nasync function ", i + 1)
     ends = [x for x in (j, k) if x > i]
-    return HTML[i : min(ends) if ends else i + 4000]
+    return HTML[i : min(ends) if ends else i + 8000]
 
 
 def test_reset_search_clears_people_list_modes():
-    body = _fn("resetSearch")
+    body = _fn("resetView")
     assert "S.ppFav=false" in body and "S.ppBuilt=false" in body and "S.ppUnop=false" in body
     assert "localStorage.ppFav='0'" in body and "localStorage.ppBuilt='0'" in body
-    assert "dashHome" in HTML and "resetSearch()" in _fn("dashHome")
-    assert "resetSearch()" in _fn("goHome")
+    assert "resetView()" in _fn("resetSearch")
+    assert "resetView()" in _fn("dashHome") and "resetView()" in _fn("goHome")
 
 
 def test_load_shows_searching_when_leaving_dashboard():

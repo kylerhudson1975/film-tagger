@@ -516,13 +516,19 @@ function tcCollapsed(){try{return new Set(JSON.parse(localStorage.getItem(TC_KEY
 function tcSave(s){try{localStorage.setItem(TC_KEY,JSON.stringify([...s]))}catch(e){}}
 function tcSelected(){const s=new Set();['all','any','none'].forEach(k=>{const el=$('f_'+k);if(el)el.value.split(',').map(x=>x.trim().toLowerCase()).filter(Boolean).forEach(x=>s.add(x))});return s}
 function toggleCat(c){const s=tcCollapsed();s.has(c)?s.delete(c):s.add(c);tcSave(s);renderTagCloud()}
-function setAllCats(collapse){tcSave(collapse?new Set(Object.keys(S.tagGroups||{})):new Set());renderTagCloud()}
+function setAllCats(collapse){
+ S.tcWantCollapse=!!collapse;
+ if(collapse&&S.tagGroups&&Object.keys(S.tagGroups).length){tcSave(new Set(Object.keys(S.tagGroups)));S.tcWantCollapse=false}
+ else if(!collapse){tcSave(new Set());S.tcWantCollapse=false}
+ renderTagCloud()}
 /* Tag counts follow the library folder: S.tagScope = {tag id: approved titles in $('f_lib')} (null = All libraries) */
 async function loadTagScope(){const lib=$('f_lib').value||'';if(!lib){S.tagScope=null;S.tagScopeLib='';return}
  if(S.tagScopeReq&&S.tagScopeReq.lib===lib)return S.tagScopeReq.p;/* one /api/tags?lib= at a time per folder (repeated loads would pile up this slow query) */
  const p=(async()=>{try{const j=await api('/api/tags?'+new URLSearchParams({lib}));if(($('f_lib').value||'')!==lib)return;S.tagScope=Object.fromEntries(j.map(t=>[t.id,t.n]));S.tagScopeLib=lib}catch(e){}finally{if(S.tagScopeReq&&S.tagScopeReq.p===p)S.tagScopeReq=null}})();
  S.tagScopeReq={lib,p};return p}
-function renderTagCloud(){const sc=S.tagScope&&S.tagScopeLib===($('f_lib').value||'')?S.tagScope:null,col=tcCollapsed(),sel=tcSelected(),tn=t=>sc?(sc[t.id]||0):t.n;
+function renderTagCloud(){
+ if(S.tcWantCollapse&&S.tagGroups&&Object.keys(S.tagGroups).length){tcSave(new Set(Object.keys(S.tagGroups)));S.tcWantCollapse=false}
+ const sc=S.tagScope&&S.tagScopeLib===($('f_lib').value||'')?S.tagScope:null,col=tcCollapsed(),sel=tcSelected(),tn=t=>sc?(sc[t.id]||0):t.n;
  const g=sc?Object.fromEntries(Object.entries(S.tagGroups||{}).map(([c,ts])=>[c,ts.filter(t=>tn(t)>0||sel.has(t.name.toLowerCase()))]).filter(([c,ts])=>ts.length)):(S.tagGroups||{});
  const ctl=`<div class=muted style="font-size:11px;margin:2px 0"><a href="#" onclick="setAllCats(false);return false">Expand all</a> · <a href="#" onclick="setAllCats(true);return false">Collapse all</a></div>`;
  $('tagcloud').innerHTML=ctl+Object.entries(g).map(([c,ts])=>{const shut=col.has(c),vis=shut?ts.filter(t=>sel.has(t.name.toLowerCase())):ts;
@@ -550,13 +556,51 @@ function tsPick(k,i){const t=TS.l[i];if(!t)return;const el=$('f_'+k),parts=el.va
   if(e.key=='ArrowDown'||e.key=='ArrowUp'){e.preventDefault();const n=TS.l.length;if(!n)return;TS.i=e.key=='ArrowDown'?(TS.i+1)%n:(TS.i<=0?n-1:TS.i-1);tsShow(k)}
   else if(e.key=='Enter'&&TS.i>=0){e.preventDefault();tsPick(k,TS.i)}else if(e.key=='Escape'){$('sug_'+k).style.display='none'}})});
 function addF(e,name){const el=$(e.shiftKey?'f_none':'f_all'),ot=$(e.shiftKey?'f_all':'f_none'),lc=name.toLowerCase(),sp=v=>v.split(',').map(s=>s.trim()).filter(Boolean);let l=sp(el.value);const on=l.some(x=>x.toLowerCase()==lc);const o=sp(ot.value),inO=o.some(x=>x.toLowerCase()==lc);if(inO)ot.value=o.filter(x=>x.toLowerCase()!=lc).join(', ');if(on&&!inO)l=l.filter(x=>x.toLowerCase()!=lc);else if(!on)l.push(name);el.value=l.join(', ');renderTagCloud();load()}
-/* Home's reset: empty search, no filters, Search in: Everything, all libraries, title order (also used by Dashboard + startup) */
-function resetSearch(){closeM();$('libPop').classList.remove('open');$('ctx').style.display='none';
- FK.forEach(k=>{if(k!='in'&&k!='lib')$('f_'+k).value=''});$('q').value='';setLib('');setIn('');$('sort').value='title';S.order='asc';$('ord').textContent='↑';renderMpaa();S.sel.clear();$('content').scrollTop=0;
- /* Dashboard / Home reset: back to a name search, not the leftover Built profiles or Favorites list (those APIs can take minutes). */
- S.ppFav=false;S.ppBuilt=false;S.ppUnop=false;S.favs=null;S.built=null;S.unop=null;S.peopleError=null;
- try{localStorage.ppFav='0';localStorage.ppBuilt='0';localStorage.ppUnop='0'}catch(e){}}
-function goHome(){try{setAllCats(true)}catch(e){}resetSearch();renderTagCloud();$('side').scrollTop=0;load()}
+/* Home and Dashboard reset: every piece of view state back to the startup defaults.
+   Does not touch Settings (including the AZNude column), configured library folders, the theme, or library data.
+   Bumps S.loadSeq so an in-flight search, dashboard, or person page cannot paint over the new view. */
+function resetView(){
+ S.loadSeq=(S.loadSeq||0)+1;clearTimeout(lt);
+ closeM();
+ try{if(S.fg&&typeof fgClose==='function')fgClose()}catch(e){}
+ $('libPop').classList.remove('open');$('ctx').style.display='none';
+ const ts=$('toast');if(ts){ts.style.display='none';clearTimeout(ts._t)}
+ ['sug_all','sug_any','sug_none'].forEach(id=>{const e=$(id);if(e)e.style.display='none'});
+ const ls=$('libSearch');if(ls)ls.value='';
+ FK.forEach(k=>{if(k!='in'&&k!='lib')$('f_'+k).value=''});
+ $('q').value='';setLib('');setIn('');$('sort').value='title';S.order='asc';$('ord').textContent='↑';renderMpaa();
+ S.sel.clear();S.lastClick=null;$('content').scrollTop=0;$('side').scrollTop=0;
+ const ph=$('personHdr');if(ph)ph.style.display='none';const bu=$('bulk');if(bu)bu.style.display='none';
+ S.view=localStorage.view='grid';
+ S.page=null;S.pageId=null;S.stLib='';S.gridLib='';
+ S.tagScope=null;S.tagScopeLib='';
+ S.people=[];S.peopleTotal=0;S.peopleAgeOut=0;S.peopleLib='';S.peopleError=null;
+ S.ppFav=false;S.ppBuilt=false;S.ppUnop=false;S.favs=null;S.built=null;S.unop=null;S.bgrp=null;
+ S.ppOnly=false;S.ppDesc=false;S.ppScOnly=false;
+ S.uSort={k:'years',d:-1};S.bSort={k:'busiest_n',d:-1};S.bgOrd='scenes';S.bGroup='';S.bgOpen={};
+ S.pfTab='fav';S.pfCat='';S.pfSGroup='label';S.pfAll=null;S.pfSel=null;S.pfQv='';S.pfEth='';S.ethIds=null;
+ const pfq=$('pfQ');if(pfq)pfq.value='';
+ S.nethMode='one';
+ if(typeof DSH!=='undefined'){DSH.er=null;DSH.ex=null;DSH.scope='films'}
+ try{
+  localStorage.ppFav='0';localStorage.ppBuilt='0';localStorage.ppUnop='0';
+  localStorage.ppOnly='0';localStorage.ppDesc='0';localStorage.ppScOnly='0';
+  localStorage.uSort=JSON.stringify(S.uSort);localStorage.bSort=JSON.stringify(S.bSort);
+  localStorage.bgOrd='scenes';localStorage.bGroup='';localStorage.bgOpen='{}';
+  localStorage.pfTab='fav';localStorage.pfSGroup='label';localStorage.nethMode='one';
+  localStorage.removeItem('dshChart');
+  localStorage.acView='chart';if(typeof AC!=='undefined')AC.view='chart';
+  localStorage.slSort='n';localStorage.slDir=-1;
+  if(typeof SL!=='undefined'){SL.sort='n';SL.dir=-1;SL.country='';SL.d=null;SL.lib=null}
+  localStorage.removeItem('stChart');localStorage.removeItem('stShow');localStorage.removeItem('stTl');
+  localStorage.removeItem('ppInsChart');localStorage.removeItem('ppInsMode');localStorage.removeItem('ppInsOpen');
+  localStorage.removeItem('ppInsScope');localStorage.removeItem('ppWwSort');
+ }catch(e){}
+ try{setAllCats(true)}catch(e){S.tcWantCollapse=true}
+ dashNav(false);
+}
+function resetSearch(){resetView()}
+function goHome(){resetView();renderTagCloud();$('side').scrollTop=0;load()}
 document.addEventListener('keydown',e=>{if(e.altKey&&!e.ctrlKey&&!e.metaKey&&(e.key=='h'||e.key=='H'||e.code=='KeyH')){e.preventDefault();goHome()}});
 function clearF(){FK.forEach(k=>{if(k!='lib'&&k!='in')$('f_'+k).value=''});renderMpaa();$('q').value='';load()}
 async function saveSearch(){const name=prompt('Name for this search?');if(!name)return;await api('/api/searches',{method:'POST',body:{name,query:{...query(),sort:$('sort').value,order:S.order}}});refreshMeta()}
@@ -2319,8 +2363,8 @@ async function showDash(opt={}){
  if(!opt.keep&&!S.restoring)closeM();S.page='dash';S.sel.clear();$('personHdr').style.display='none';$('bulk').style.display='none';$('count').textContent='';$('selAllBtn').style.display='none';dashNav(true);
  if(!opt.keep){$('content').innerHTML='<div class=dsh><p class=muted>Loading dashboard…</p></div>';$('content').scrollTop=0}
  if(ex)return showEx(ex,opt);DSH.ex=null;
- let d;try{d=await api('/api/dashboard?scope='+encodeURIComponent(DSH.scope||'')+(opt.force?'&force=1':''))}catch(e){if(S.page=='dash')$('content').innerHTML='<div class=dsh><p class=muted>Could not load the dashboard.</p></div>';return}
- if(S.page!='dash'||DSH.ex)return;DSH.d=d;DSH.acts=[];const st=$('content').scrollTop;$('content').innerHTML=dashHtml(d);if(opt.keep)$('content').scrollTop=st}
+ const seq=S.loadSeq;let d;try{d=await api('/api/dashboard?scope='+encodeURIComponent(DSH.scope||'')+(opt.force?'&force=1':''))}catch(e){if(seq!==S.loadSeq)return;if(S.page=='dash')$('content').innerHTML='<div class=dsh><p class=muted>Could not load the dashboard.</p></div>';return}
+ if(seq!==S.loadSeq||S.page!='dash'||DSH.ex)return;DSH.d=d;DSH.acts=[];const st=$('content').scrollTop;$('content').innerHTML=dashHtml(d);if(opt.keep)$('content').scrollTop=st}
 function dshGo(set,filmsOnly){S.keepFilm=true;closeM();S.keepFilm=false;FK.forEach(k=>{if(k!='in'&&k!='lib')$('f_'+k).value=''});$('q').value='';if(['people','studios'].includes($('f_in').value))setIn('');setLib('');S.sel.clear();
  for(const k in set){if(k=='lib')setLib(set[k]);else $('f_'+k).value=set[k]}if(filmsOnly)$('f_special').value='films_only';renderMpaa();$('content').scrollTop=0;load()}
 function dshMovies(){const v=DSH.d&&DSH.d.stats&&DSH.d.stats.movies_lib;if(v)dshGo({lib:v})}
@@ -2386,7 +2430,7 @@ const DSC={films:'Films',movies:'Movies',classic:'Classic Porn',scenes:'Scenes'}
 function dshA(i){const f=DSH.acts&&DSH.acts[i];if(f)f()}
 function dAct(fn){(DSH.acts=DSH.acts||[]).push(fn);return `dshA(${DSH.acts.length-1})`}
 /* Dashboard nav button = default view (like Home): Films scope, no drill-down, default chart toggles, top of page */
-function dashHome(){try{setAllCats(true)}catch(e){}resetSearch();renderTagCloud();$('side').scrollTop=0;localStorage.removeItem('dshChart');DSH.er=null;showDash({scope:'films',ex:null})}
+function dashHome(){resetView();renderTagCloud();$('side').scrollTop=0;showDash({scope:'films',ex:null})}
 function dshScope(k){DSH.scope=(DSH.scope==k?'':k)||'';showDash({ex:null})}
 function dshGoF(f){const o={...f};dshGo(o)}
 function dshDrill(add,label){const SF=(DSH.d&&DSH.d.scope_filter)||{};const f={...SF,...add};showDash({ex:{f,trail:[{label,f}]}})}
@@ -2396,8 +2440,8 @@ function dshCrumb(i){const ex=DSH.ex;if(!ex)return;if(i<0)return showDash({ex:nu
 function dshSet(k,v){if(!DSH.ex)return;DSH.ex={...DSH.ex,[k]:v};if(k=='chart')localStorage.dshChart=v;const c=history.state;if(c&&c.page=='dash')history.replaceState({...c,ex:DSH.ex},'');renderEx()}
 function exParams(f){const p=new URLSearchParams();for(const k in f){if(f[k]===''||f[k]==null)continue;if(k=='special')p.set(f[k],1);else p.set(k,f[k])}return p}
 async function showEx(ex,opt={}){DSH.ex=ex;if(!opt.keep){$('content').innerHTML='<div class=dsh><p class=muted>Crunching numbers…</p></div>';$('content').scrollTop=0}
- let r;try{r=await api('/api/dash/explore?'+exParams(ex.f))}catch(e){if(S.page=='dash')$('content').innerHTML='<div class=dsh><p class=muted>Could not load this view.</p></div>';return}
- if(S.page!='dash'||DSH.ex!==ex)return;DSH.er=r;renderEx(opt.keep)}
+ const seq=S.loadSeq;let r;try{r=await api('/api/dash/explore?'+exParams(ex.f))}catch(e){if(seq!==S.loadSeq)return;if(S.page=='dash')$('content').innerHTML='<div class=dsh><p class=muted>Could not load this view.</p></div>';return}
+ if(seq!==S.loadSeq||S.page!='dash'||DSH.ex!==ex)return;DSH.er=r;renderEx(opt.keep)}
 function dTime(rows,o){/* rows:[{k,label,films,scenes}] -> SVG bar (stacked) or line chart; o:{mode,click(k)->js,title(r)} */
  const W=680,H=250,L=40,T=14,B=30,n=Math.max(1,rows.length),pw=(W-L-8)/n,y0=H-B,mx=Math.max(1,...rows.map(r=>r.films+(o.line?0:r.scenes)),...(o.line?rows.map(r=>r.scenes):[0]));
  const nice=v=>{const p=Math.pow(10,Math.floor(Math.log10(v))),m=v/p;return (m<=1?1:m<=2?2:m<=5?5:10)*p},top=Math.max(4,nice(mx)),sc=(y0-T)/top;
