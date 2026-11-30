@@ -1192,7 +1192,7 @@ async function openFilm(id){histFilm(id);const f=await api('/api/films/'+id);if(
 async function addOne(id){const n=$('e_tag').value.trim();if(!n)return;await api('/api/bulk/tags',{method:'POST',body:{film_ids:[id],add:[{name:n,category:$('e_cat').value||null}]}});refreshMeta();openFilm(id)}
 function imdbIdOf(v){v=String(v||'').trim();if(!v)return '';const m=v.match(/tt\d{5,}/i)||v.match(/^(\d{5,})$/);if(!m)return null;return m[0].toLowerCase().startsWith('tt')?m[0].toLowerCase():('tt'+m[1].padStart(7,'0'))}
 function syncImdbLink(){const inp=$('e_imdb_id'),a=$('e_imdb_link');if(!inp||!a)return;const id=imdbIdOf(inp.value);if(id){a.href='https://www.imdb.com/title/'+id+'/';a.target='_blank';a.rel='noopener';a.textContent=id;a.style.display='';a.style.color='';a.title='Open on IMDb'}else{a.removeAttribute('href');a.textContent='';a.style.display='none'}}
-function imdbFieldHtml(f){const raw=esc(f.imdb_id||'');const id=imdbIdOf(f.imdb_id||'')||'';const link=id?`<a id=e_imdb_link href="https://www.imdb.com/title/${id}/" target=_blank rel=noopener>${id}</a>`:`<a id=e_imdb_link style="display:none" target=_blank rel=noopener></a>`;return `<div><label>IMDb id</label><div class=row style="gap:4px"><input id=e_imdb_id value="${raw}" placeholder="tt1234567 or imdb.com/title/… link" style="flex:1" oninput="syncImdbLink()">${link}</div></div>`}
+function imdbFieldHtml(f){const raw=esc(f.imdb_id||'');const id=imdbIdOf(f.imdb_id||'')||'';const link=id?`<a id=e_imdb_link href="https://www.imdb.com/title/${id}/" target=_blank rel=noopener>${id}</a>`:`<a id=e_imdb_link style="display:none" target=_blank rel=noopener></a>`;const load=(f.kind==='scene'||!f.id)?'':`<button class=sidebtn title="Load details from this IMDb id. Tries TMDB first; if TMDB has no match, reads IMDb's public title page. Hand-edited fields and a custom poster are kept." onclick="loadImdbId(${f.id})">Load</button>`;return `<div><label>IMDb id</label><div class=row style="gap:4px"><input id=e_imdb_id value="${raw}" placeholder="tt1234567 or imdb.com/title/… link" style="flex:1" oninput="syncImdbLink()">${link}${load}</div><div id=imdbLoadMsg class=muted style="margin-top:4px;font-size:12px"></div></div>`}
 function formVals(){const d={};['title','original_title','user_akas','year','runtime','director','rating','mpaa','watched','cast_','writers','producers','cinematographer','composer','country','studio','resolution','primary_genre','aznude_status','subtitles','plot','notes','storage','tmdb_id','imdb_id','poster','release_date','tpdb_id','mc_slug'].forEach(k=>{if($('e_'+k))d[k]=$('e_'+k).value});d.paths=$('e_paths').value.split('\n').map(s=>s.trim()).filter(Boolean);return d}
 function tmdbRefOf(v){v=String(v||'').trim();if(!v)return {id:'',kind:null};let m=v.match(/themoviedb\.org\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?(movie|tv)\/(\d+)/);if(m)return {id:m[2],kind:m[1]};m=v.match(/^(?:(movie|tv)[:\/])?(\d+)$/);if(m)return {id:m[2],kind:m[1]||null};return {id:null,kind:null}}
 function tmdbIdOf(v){const r=tmdbRefOf(v);return r.id===null?null:r.id}
@@ -1293,6 +1293,28 @@ async function reviewUnmatched(){const d=await api('/api/tpdb/unmatched');
 async function useCand(fid,cid){try{const r=await api(`/api/films/${fid}/tpdb`,{method:'POST',body:{tpdb_id:cid}});if(r.mkv_status&&r.mkv_status!='updated')toast(r.mkv_note,7000);const el=$('ru_'+fid),fp=((r.files||[])[0]||{}).path||'';if(el)el.innerHTML=`<span class=muted>✓ Matched${fp?' → '+esc(fp.split(/[\\/]/).pop()):''}</span>`;reload();refreshMeta()}catch(e){toast(e.message||'ThePornDB lookup failed')}}
 async function loadTmdbId(id){if(!tmdbIdOf($('e_tmdb_id').value)){toast('Enter a TMDB id or paste a themoviedb.org movie or TV link first');return}
  if(await saveWithTmdb(id,true)){reload();refreshMeta();openFilm(id)}}
+async function loadImdbId(id){
+ const iid=imdbIdOf(($('e_imdb_id')||{}).value||'');
+ const msg=$('imdbLoadMsg');
+ const setMsg=(html,bad)=>{if(msg)msg.innerHTML=bad?`<span style="color:var(--bad)">${html}</span>`:html};
+ if(iid===null||!iid){toast('Enter an IMDb id (tt1234567) or paste an imdb.com/title/… link first');setMsg('Enter an IMDb id first',true);return}
+ setMsg('Loading…');
+ const d=formVals(),ch=changedFields(d);
+ if(!(await saveWithTmdb(id,false)))return;
+ try{
+  const r=await api(`/api/films/${id}/imdb`,{method:'POST',body:{imdb_id:iid,keep:ch}});
+  const src=r.source==='tmdb'?'TMDB (via IMDb id)':'IMDb';
+  const filled=(r.filled||[]).join(', ');
+  const kept=(r.kept||[]).length?` · kept your edits: ${r.kept.join(', ')}`:'';
+  const note=r.tmdb_note?` · ${r.tmdb_note}`:'';
+  const text=`Loaded from ${src}`+(filled?` · filled ${filled}`:'')+kept+note;
+  toast(text);if(r.rename_note){toast(r.rename_note);if(/could not be renamed|Not renamed|Name collision|not reachable|in use|library folder/i.test(r.rename_note))alert(r.rename_note)}
+  reload();refreshMeta();openFilm(id);
+ }catch(e){
+  const m=(e&&(e.error||e.message))||'IMDb load failed';
+  setMsg(esc(m),true);toast(m);
+ }
+}
 async function saveFilm(id){const d=formVals();if(id){if(!await saveWithTmdb(id,false))return}else await api('/api/films',{method:'POST',body:d});closeM();reload();refreshMeta()}
 function newFilm(){openM(`<h3>New film</h3>`+['title','release_date','runtime','director','rating','mpaa','cast_','plot','notes','storage','tmdb_id','imdb_id','poster'].map(k=>`<label>${k.replace('_','')}</label><input id=e_${k}>`).join('')+
  `<input type=hidden id=e_watched value=0><label>File path(s), one per line</label><textarea id=e_paths></textarea><div style="text-align:right;margin-top:10px"><button class=pri onclick="saveFilm(0)">Create</button></div>`)}

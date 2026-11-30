@@ -10,6 +10,7 @@ import gallery as gallerymod
 import mkvtag
 import metacritic as mcmod
 import imdbyears as imdbmod
+import imdbload
 
 APP_VERSION = "1.4.3"  # keep in sync with installer/FilmTagger.nsi APPVER
 REPO = "kylerhudson1975/film-tagger"
@@ -2390,7 +2391,7 @@ def merge_cast_roles(existing, incoming, only_names=None, replace_crewish=False)
             out[name] = ch
     return out
 
-def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=None):
+def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=None, dry_run=False):
     """Apply TMDB details to a film (from a movie or TV endpoint). The library row stays a film.
     Never removes or alters existing tags (approved or pending): genres are only
     added when the film does not already have that tag. Hand-edited fields (edited_fields) are never replaced,
@@ -2427,6 +2428,7 @@ def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=N
     lock = ed | set(keep)
     if lock & {"year", "release_date"}: lock |= {"year", "release_date"}  # a hand-set year or date blocks both
     if is_scene(c, fid): lock |= {"release_date"}  # scenes keep their ThePornDB/file-name date
+    proposed = {k: v for k, v in upd.items() if k not in TMDB_NEVER}
     upd = {k: v for k, v in upd.items() if k not in lock and k not in TMDB_NEVER}
     upd["tmdb_id"] = m["id"]; upd["tmdb_status"] = "matched"
     upd["tmdb_kind"] = m.get("_tmdb_kind") or "movie"
@@ -2457,6 +2459,11 @@ def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=N
     imdbmod.enrich_tmdb_apply(upd, lock, m,
                               film_title=prev["title"] if prev else None,
                               film_original=prev["original_title"] if prev else None)
+    if dry_run:
+        proposed = dict(proposed)
+        for k in ("tmdb_id", "tmdb_kind", "title", "director", "imdb_id", "year", "release_date"):
+            if k in upd: proposed[k] = upd[k]
+        return upd, proposed
     c.execute(f"UPDATE films SET {','.join(k+'=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
     if "year" in upd and (prev["year"] if prev else None) != upd.get("year"):
         invalidate_metacritic_for_year(c, fid)
@@ -2465,6 +2472,7 @@ def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=N
     if "primary_genre" not in ed and "primary_genre" not in set(keep):  # only fills an empty value
         if db.is_classic_porn(c, fid): db.set_porn_primary_genre(c, fid)  # never a TMDB genre for Classic Porn
         elif gnames: db.set_primary_genre(c, fid, gnames[0], only_if_empty=True)
+    return upd
 
 # ---------- bulk poster/metadata job ----------
 import threading, re as _re, unicodedata
@@ -3656,6 +3664,149 @@ def tmdb_apply(fid):
     keep = [k for k in d.get("keep", []) if k in FILM_FIELDS]  # fields the user changed in this edit win
     apply_movie(c, fid, m, respect_edits=True, genres=d.get("genres", True), keep=keep, tmdb_kind=kind)
     c.commit(); after_movie_apply(c, fid); return get_film(fid)
+
+IMDB_REPORT = ("title", "original_title", "year", "release_date", "runtime", "director", "cast_",
+               "plot", "poster", "mpaa", "writers", "producers", "cinematographer", "composer",
+               "country", "studio", "imdb_id", "tmdb_id")
+
+def _film_locks(c, fid, keep=()):
+    ed = set(json.loads((c.execute("SELECT edited_fields FROM films WHERE id=?", (fid,)).fetchone() or [None])[0] or "[]"))
+    lock = ed | set(keep)
+    if lock & {"year", "release_date"}: lock |= {"year", "release_date"}
+    return ed, lock
+
+def _imdb_report(incoming, applied, lock):
+    """Fields actually filled, and fields the source had but a hand-edit/keep blocked."""
+    filled = {k: applied[k] for k in IMDB_REPORT if k in applied}
+    kept = [k for k in IMDB_REPORT if k in incoming and k in lock]
+    return filled, kept
+
+def apply_imdb_page(c, fid, data, keep=(), dry_run=False):
+    """Fill from a parsed IMDb title page. Never sets tmdb_id and never renames files.
+    Skips poster when the film has a custom poster or poster is locked. Hand-edited fields stay put."""
+    incoming = {}
+    if data.get("title"): incoming["title"] = db.strip_title_quotes(data["title"])
+    if data.get("original_title"): incoming["original_title"] = data["original_title"]
+    if data.get("year"): incoming["year"] = int(data["year"])
+    if data.get("release_date"): incoming["release_date"] = data["release_date"]
+    if data.get("runtime"): incoming["runtime"] = int(data["runtime"])
+    if data.get("director"): incoming["director"] = data["director"]
+    if data.get("cast_"): incoming["cast_"] = data["cast_"]
+    if data.get("poster"): incoming["poster"] = data["poster"]
+    if data.get("imdb_id"): incoming["imdb_id"] = data["imdb_id"]
+    ed, lock = _film_locks(c, fid, keep)
+    row = c.execute("SELECT custom_poster, poster, cast_, cast_roles FROM films WHERE id=?", (fid,)).fetchone()
+    if (row and (row["custom_poster"] or "").strip()) or "poster" in lock or "custom_poster" in ed:
+        incoming.pop("poster", None)
+        lock = set(lock) | {"poster"}
+    if is_review(c, fid):
+        incoming.pop("poster", None)
+    upd = {k: v for k, v in incoming.items() if v not in (None, "") and k not in lock and k not in TMDB_NEVER}
+    if "cast_roles" not in lock and data.get("cast_roles"):
+        try: cur_roles = json.loads((row["cast_roles"] if row else None) or "{}") or {}
+        except Exception: cur_roles = {}
+        cast_str = upd.get("cast_") if "cast_" in upd else ((row["cast_"] if row else None) or "")
+        names = split_people(cast_str)
+        roles = dict(cur_roles)
+        for n, ch in (data.get("cast_roles") or {}).items():
+            if n and ch and n in (set(names) or {n}):
+                roles[n] = ch
+        if roles != cur_roles:
+            upd["cast_roles"] = json.dumps(roles, ensure_ascii=False)
+    filled, kept = _imdb_report(incoming, upd, lock)
+    if dry_run:
+        return upd, filled, kept
+    upd["updated_at"] = time.time()
+    if upd:
+        c.execute(f"UPDATE films SET {','.join(k+'=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
+    return upd, filled, kept
+
+def tmdb_find_by_imdb(key, imdb_id):
+    """TMDB /find by IMDb id. Prefer a movie result, else TV. Returns (tmdb_id, kind) or (None, None)."""
+    r = tmdb(f"find/{imdb_id}", key, external_source="imdb_id", include_adult="true") or {}
+    movies, tvs = r.get("movie_results") or [], r.get("tv_results") or []
+    if movies and movies[0].get("id"): return int(movies[0]["id"]), "movie"
+    if tvs and tvs[0].get("id"): return int(tvs[0]["id"]), "tv"
+    return None, None
+
+def _film_json(fid, extra):
+    resp = get_film(fid)
+    data = resp.get_json() if hasattr(resp, "get_json") else resp
+    if isinstance(resp, tuple):
+        data = resp[0].get_json() if hasattr(resp[0], "get_json") else resp[0]
+    data = dict(data or {})
+    data.update(extra)
+    return jsonify(data)
+
+@app.post("/api/films/<int:fid>/imdb")
+def imdb_apply(fid):
+    """Load from an IMDb id: TMDB /find first, else IMDb's public title page.
+    Body: {imdb_id: tt… or URL, keep: [fields changed in the edit window], dry_run: bool}.
+    Never overwrites hand-edited fields. dry_run previews without writing or renaming."""
+    c = C()
+    if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone():
+        return jsonify(error="No such film"), 404
+    if is_scene(c, fid):
+        return jsonify(error="Scenes use ThePornDB, not IMDb Load"), 400
+    d = request.json or {}
+    iid = imdbmod.parse_imdb_id(d.get("imdb_id") or "")
+    if not iid:
+        row = c.execute("SELECT imdb_id FROM films WHERE id=?", (fid,)).fetchone()
+        iid = imdbmod.parse_imdb_id((row["imdb_id"] if row else "") or "")
+    if not iid:
+        return jsonify(error="Enter an IMDb id (tt1234567) or paste an imdb.com/title/… link"), 400
+    keep = [k for k in (d.get("keep") or []) if k in FILM_FIELDS or k == "cast_roles"]
+    dry = bool(d.get("dry_run"))
+    key = db.get_setting(c, "tmdb_key", "")
+    tmdb_note, tid, kind = None, None, None
+    if key:
+        try:
+            tid, kind = tmdb_find_by_imdb(key, iid)
+        except urllib.error.HTTPError as e:
+            if e.code == 401: tmdb_note = "TMDB rejected the API key; trying IMDb directly"
+            else: tmdb_note = f"TMDB error {e.code}; trying IMDb directly"
+        except Exception as e:
+            tmdb_note = f"Could not reach TMDB ({e}); trying IMDb directly"
+    if tid:
+        try:
+            m = tmdb_get(key, tid, kind)
+        except urllib.error.HTTPError as e:
+            if e.code == 404: return jsonify(error=f"TMDB has no {kind or 'movie'} with id {tid}"), 404
+            if e.code == 401: return jsonify(error="TMDB rejected the API key (401)"), 502
+            return jsonify(error=f"TMDB error {e.code}"), 502
+        except Exception as e:
+            return jsonify(error=f"Could not reach TMDB: {e}"), 502
+        ed, lock = _film_locks(c, fid, keep)
+        applied, proposed = apply_movie(c, fid, m, respect_edits=True, keep=keep, tmdb_kind=kind, dry_run=True)
+        if "imdb_id" not in lock:
+            applied = dict(applied, imdb_id=iid)
+            proposed = dict(proposed, imdb_id=iid)
+        filled, kept = _imdb_report(proposed, applied, lock)
+        extra = dict(source="tmdb", imdb_id=iid, tmdb_id=tid, tmdb_kind=kind, filled=list(filled),
+                     fields=filled, kept=kept, dry_run=dry)
+        if tmdb_note: extra["tmdb_note"] = tmdb_note
+        if dry:
+            return jsonify(extra)
+        apply_movie(c, fid, m, respect_edits=True, keep=keep, tmdb_kind=kind)
+        if "imdb_id" not in lock:
+            c.execute("UPDATE films SET imdb_id=? WHERE id=?", (iid, fid))
+        c.commit()
+        note, mkv = after_movie_apply(c, fid)
+        if note: extra["rename_note"] = note
+        if mkv: extra["mkv"] = mkv
+        return _film_json(fid, extra)
+    data, err = imdbload.fetch_imdb_title(iid)
+    if err:
+        status = 404 if "has no title" in err else 502
+        return jsonify(error=err), status
+    _upd, filled, kept = apply_imdb_page(c, fid, data, keep=keep, dry_run=dry)
+    extra = dict(source="imdb", imdb_id=iid, tmdb_id=None, tmdb_kind=None, filled=list(filled),
+                 fields=filled, kept=kept, dry_run=dry)
+    if tmdb_note: extra["tmdb_note"] = tmdb_note
+    if dry:
+        return jsonify(extra)
+    c.commit()
+    return _film_json(fid, extra)
 
 # ---------- backup ----------
 TABLES = ["films", "files", "categories", "tags", "film_tags", "smart_queue", "aznude_queue", "saved_searches", "settings"]
