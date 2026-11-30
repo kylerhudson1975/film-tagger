@@ -83,6 +83,7 @@ th{position:sticky;top:-12px;background:var(--p);cursor:pointer;user-select:none
 .pend{border:1px solid var(--ai);border-radius:8px;padding:8px;margin:8px 0}
 .tagcloud .tag{cursor:pointer}
 .plinks a,#personHdr a,a.clink,.plinks a:visited,#personHdr a:visited,a.clink:visited{color:#d4d4d4;text-decoration:none;border-bottom:1px dotted #888}.plinks a:hover,#personHdr a:hover{color:#fff;border-bottom-color:#fff}
+#castAllBox{margin-top:6px;border:1px solid var(--b);border-radius:6px;padding:8px;background:var(--p2)}#castAllQ{width:100%;margin:0 0 6px}#castAllList{max-height:240px;overflow:auto}#castAllList .cast-all-row{padding:2px 0;line-height:1.4}#castAllList .cast-all-row.hid{display:none}
 a.cast-tip{position:relative}a.cast-tip[data-tip]:hover::after,a.cast-tip[data-tip]:focus::after{content:attr(data-tip);position:absolute;left:50%;bottom:calc(100% + 7px);transform:translateX(-50%);background:#1a2030;border:1px solid var(--a);color:var(--t);padding:4px 9px;border-radius:6px;white-space:nowrap;font-size:12px;line-height:1.3;z-index:60;pointer-events:none;box-shadow:0 4px 14px #000a}
 a.cast-tip[data-tip]:hover::before,a.cast-tip[data-tip]:focus::before{content:"";position:absolute;left:50%;bottom:calc(100% + 1px);transform:translateX(-50%);border:6px solid transparent;border-top-color:var(--a);z-index:60;pointer-events:none}
 .tlink,.tlink:visited{color:inherit;text-decoration:none}.tlink:hover{text-decoration:underline;color:#fff}
@@ -414,12 +415,21 @@ function castRoleMap(f){let r=f&&f.cast_roles;if(!r)return{};if(typeof r==='stri
 function splitPeople(v){if(!v)return[];if(Array.isArray(v))return v.map(x=>String(x||'').trim()).filter(Boolean);const mark='\uE000';const s=String(v).replace(/,\s*((?:Jr|Sr)\.?|II|III|IV)(?=,|$)/gi,(_,suf)=>mark+suf);return s.split(',').map(x=>x.trim().replaceAll(mark,', ')).filter(Boolean)}
 function peopleNameKey(s){return String(s||'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/\bjunior\b/g,'jr').replace(/\bsenior\b/g,'sr').replace(/[^a-z0-9]+/g,'')}
 function castRoleFor(roles,name){if(!roles)return'';const exact=(roles[name]||'').trim();if(exact)return exact;const k=peopleNameKey(name);for(const[n,ch]of Object.entries(roles)){const v=String(ch||'').trim();if(v&&peopleNameKey(n)===k)return v}return''}
+const CAST_SHOW=15;
 function peopleField(f,k,role){const v=f[k]||'',names=role==='cast'?splitPeople(v):v.split(',').map(s=>s.trim()).filter(Boolean),roles=role==='cast'?castRoleMap(f):{};
  const link=n=>{const ch=role==='cast'?castRoleFor(roles,n):(roles[n]||'').trim();const tip=ch?'as '+ch:'';
   return `<a href="#"${tip?` class=cast-tip data-tip="${esc(tip)}" title="${esc(tip)}"`:` title="Open ${esc(n)}'s page"`} onclick="filterPerson('${jsq(n)}','${role}');return false">${esc(n)}</a>`};
+ const preview=role==='cast'&&names.length>CAST_SHOW;
+ const shown=preview?names.slice(0,CAST_SHOW):names;
+ const allRows=preview?names.map(n=>{const ch=castRoleFor(roles,n);const q=peopleNameKey(n)+' '+(ch||'').toLowerCase()+' '+String(n).toLowerCase();return `<div class=cast-all-row data-q="${esc(q)}">${link(n)}${ch?` <span class=muted>as ${esc(ch)}</span>`:''}</div>`}).join(''):'';
+ const more=preview?` <a href="#" id=castShowAll class=muted title="Open the full cast in a scrollable list" onclick="toggleCastAll();return false">Show all ${names.length}</a>`:'';
+ const box=preview?`<div id=castAllBox style="display:none"><input id=castAllQ placeholder="Find a name…" oninput="filterCastAll()" autocomplete=off><div id=castAllList>${allRows}</div></div>`:'';
  return `<div><label>${ROLES[role][1]} <a href="#" title="Edit names" style="text-decoration:none" onclick="togglePF('${k}');return false">✏️</a></label>
- <div id=pv_${k} class=plinks style="min-height:1.6em">${names.map(link).join(', ')||'<span class=muted>—</span>'}</div>
+ <div id=pv_${k} class=plinks style="min-height:1.6em">${shown.map(link).join(', ')||'<span class=muted>—</span>'}${more}</div>
+ ${box}
  <div style="position:relative"><input id=e_${k} value="${esc(v)}" style="display:none" autocomplete=off placeholder="Names, comma-separated" oninput="pAC(this)" onblur="setTimeout(()=>pACclose(),200)"><div id=pac_${k} class=pac></div></div></div>`}
+function toggleCastAll(){const box=$('castAllBox'),a=$('castShowAll');if(!box||!a)return;const on=box.style.display==='none';box.style.display=on?'':'none';const n=($('castAllList')?$('castAllList').querySelectorAll('.cast-all-row').length:0);a.textContent=on?'Hide full list':('Show all '+n);if(on){const q=$('castAllQ');if(q){q.focus();q.select&&q.select()}}}
+function filterCastAll(){const q=(($('castAllQ')||{}).value||'').trim().toLowerCase();document.querySelectorAll('#castAllList .cast-all-row').forEach(r=>{const hay=((r.getAttribute('data-q')||'')+' '+(r.textContent||'')).toLowerCase();r.classList.toggle('hid',!!q&&!hay.includes(q))})}
 async function pAC(el){const k=el.id.slice(2),box=$('pac_'+k),tok=el.value.split(',').pop().trim();if(tok.length<2){box.style.display='none';return}
  let j;try{j=await api('/api/people/search?'+new URLSearchParams({q:tok,limit:8}))}catch(e){return}if(el.value.split(',').pop().trim()!==tok)return;
  if(!j.people.length){box.style.display='none';return}

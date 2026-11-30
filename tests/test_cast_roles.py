@@ -128,9 +128,9 @@ class CastRoles(unittest.TestCase):
         c.commit()
         A.apply_movie(c, fid, BRONX); c.commit(); c.close()
         f = self.cl.get(f"/api/films/{fid}").get_json()
-        # apply_movie rewrites cast_ to TMDB top 10 — that's existing behaviour; roles must cover Jr. + #11
+        # apply_movie stores the full TMDB credits cast (billing order); roles must cover Jr. + #11
         self.assertEqual(f["cast_roles"].get("Alfred Sauchelli, Jr."), "Bobby Bars")
-        # After apply, cast_ is top 10 from BRONX credits (only 5 in our fixture)
+        # After apply, cast_ is the full BRONX credits list (5 names in this fixture, including order 10)
         self.assertIn("Robert D'Andrea", f["cast_"] )
         self.assertEqual(f["cast_roles"].get("Robert D'Andrea"), "Tony Toupee")
 

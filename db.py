@@ -474,6 +474,7 @@ def connect():
     # Cast character names (TMDB cast[].character / NFO <actor><role>); JSON {actor name: character}
     if "cast_roles" not in cols: c.execute("ALTER TABLE films ADD COLUMN cast_roles TEXT")
     if "cast_roles_checked" not in cols: c.execute("ALTER TABLE films ADD COLUMN cast_roles_checked INTEGER")  # backfill tried
+    if "cast_full_checked" not in cols: c.execute("ALTER TABLE films ADD COLUMN cast_full_checked INTEGER")  # full TMDB credits cast stored
     for col, typ in (("mc_slug", "TEXT"), ("mc_metascore", "INTEGER"), ("mc_critic_count", "INTEGER"),
                      ("mc_user_score", "REAL"), ("mc_user_count", "INTEGER"), ("mc_fetched_at", "REAL"),
                      ("mc_match_ver", "INTEGER")):

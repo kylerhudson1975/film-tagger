@@ -2393,6 +2393,12 @@ def merge_cast_roles(existing, incoming, only_names=None, replace_crewish=False)
             out[name] = ch
     return out
 
+def tmdb_cast_names(credits):
+    """Billing-ordered actor names from TMDB credits.cast (the full list, not a top-N cut)."""
+    rows = [(i, x) for i, x in enumerate((credits or {}).get("cast") or []) if (x.get("name") or "").strip()]
+    rows.sort(key=lambda ix: (ix[1].get("order") is None, ix[1].get("order") if ix[1].get("order") is not None else 0, ix[0]))
+    return [ix[1]["name"].strip() for ix in rows]
+
 def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=None, dry_run=False):
     """Apply TMDB details to a film (from a movie or TV endpoint). The library row stays a film.
     Never removes or alters existing tags (approved or pending): genres are only
@@ -2405,9 +2411,10 @@ def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=N
         for x in crew.get("crew", []):
             if x.get("job") in js and x.get("name") and x["name"] not in seen: seen.append(x["name"])
         return ", ".join(seen)
+    tmdb_cast = ", ".join(tmdb_cast_names(crew))
     upd = dict(title=m.get("title"), year=int(m["release_date"][:4]) if m.get("release_date") else None, release_date=tmdb_date(m.get("release_date")),
                director=", ".join(x["name"] for x in crew.get("crew", []) if x.get("job") == "Director"),
-               cast_=", ".join(x["name"] for x in crew.get("cast", [])[:10]), runtime=m.get("runtime"),
+               runtime=m.get("runtime"),
                plot=m.get("overview"),
                writers=jobs("Screenplay", "Writer", "Story", "Novel", "Author"),
                producers=jobs("Producer", "Executive Producer"),
@@ -2439,12 +2446,19 @@ def apply_movie(c, fid, m, respect_edits=True, genres=True, keep=(), tmdb_kind=N
         if created:
             upd["director"] = ", ".join(created)
     if upd.get("title"): upd["title"] = db.strip_title_quotes(upd["title"])
+    row0 = c.execute("SELECT cast_, cast_roles FROM films WHERE id=?", (fid,)).fetchone()
+    existing_cast = (row0["cast_"] if row0 else None) or ""
+    if "cast_" in lock:
+        upd.pop("cast_", None)
+    elif tmdb_cast:
+        merged = merge_cast_names(tmdb_cast, existing_cast)
+        if merged:
+            upd["cast_"] = merged
     # Character names (cast hover tip). Never overwrite a hand-locked cast_roles value.
     if "cast_roles" not in lock:
-        row0 = c.execute("SELECT cast_, cast_roles FROM films WHERE id=?", (fid,)).fetchone()
         try: cur_roles = json.loads((row0["cast_roles"] if row0 else None) or "{}") or {}
         except Exception: cur_roles = {}
-        cast_str = upd.get("cast_") if "cast_" in upd else ((row0["cast_"] if row0 else None) or "")
+        cast_str = upd.get("cast_") if "cast_" in upd else existing_cast
         names = split_people(cast_str)
         cur_roles = remap_cast_roles(cur_roles, names)
         ids = tmdb_ids_for_cast_names(c, names)
@@ -3113,7 +3127,7 @@ def run_cast_roles_job(key, wait=0, tmdb_gap=0.3):
                                     else:
                                         CRJ["unmatched"] += 1
                                 if tid and credits is not None and not filled_cast:
-                                    names0 = [x.get("name") for x in (credits.get("cast") or [])[:10] if x.get("name")]
+                                    names0 = tmdb_cast_names(credits)
                                     if names0:
                                         cast_s = ", ".join(names0)
                                         c.execute("UPDATE films SET cast_=?, updated_at=? WHERE id=? AND COALESCE(edited_fields,'') NOT LIKE ?",
@@ -3244,11 +3258,137 @@ def cast_roles_job_start():
     if not CRJ.get("running"): run_cast_roles_job(key)
     return jsonify(dict(CRJ, requeued=requeued))
 
+FCJ = dict(running=False, phase=None, done=0, total=0, updated=0, skipped_hand=0, skipped_same=0,
+           errors=0, started=None, finished=None, error=None, cancel=False)
+
+def _fullcast_pending(c):
+    """TMDB-matched, non-scene library films not yet checked by the full-cast backfill."""
+    return [r[0] for r in c.execute(
+        "SELECT f.id FROM films f WHERE f.tmdb_id IS NOT NULL AND TRIM(CAST(f.tmdb_id AS TEXT))!='' "
+        "AND f.cast_full_checked IS NULL AND COALESCE(f.kind,'')!='scene' "
+        "AND f.id IN (SELECT film_id FROM files) ORDER BY f.id")]
+
+def _fullcast_hand_count(c):
+    return c.execute(
+        "SELECT COUNT(*) FROM films f WHERE f.tmdb_id IS NOT NULL AND TRIM(CAST(f.tmdb_id AS TEXT))!='' "
+        "AND COALESCE(f.kind,'')!='scene' AND f.id IN (SELECT film_id FROM files) "
+        "AND COALESCE(f.edited_fields,'') LIKE ?",
+        ('%"cast_"%',)
+    ).fetchone()[0]
+
+def run_fullcast_job(key, wait=0, tmdb_gap=0.3, sync=False):
+    """Resumable backfill: store the full TMDB credits cast on matched films.
+    Never overwrites a hand-edited cast_. Merges so IAFD/IMDb/existing names are not dropped.
+    Polite TMDB rate (~3/s). Safe to stop and restart (cast_full_checked)."""
+    def work():
+        if wait:
+            time.sleep(wait)
+        c = C(); rl = RateLimiter(max(1, int(1.0 / max(tmdb_gap, 0.05))))
+        try:
+            todo = _fullcast_pending(c)
+            FCJ.update(phase="fullcast", total=len(todo), done=0, updated=0, skipped_hand=0, skipped_same=0,
+                       errors=0, started=time.time(), finished=None, error=None, cancel=False)
+            for fid in todo:
+                if FCJ.get("cancel"):
+                    break
+                try:
+                    row = c.execute(
+                        "SELECT cast_, cast_roles, tmdb_id, tmdb_kind, edited_fields FROM films WHERE id=?",
+                        (fid,)).fetchone()
+                    if not row:
+                        FCJ["done"] += 1; continue
+                    ed = set(json.loads(row["edited_fields"] or "[]"))
+                    if "cast_" in ed:
+                        c.execute("UPDATE films SET cast_full_checked=1 WHERE id=?", (fid,)); c.commit()
+                        FCJ["skipped_hand"] += 1; FCJ["done"] += 1
+                        continue
+                    if not key:
+                        FCJ["error"] = "No TMDB API key set in Settings"; break
+                    kind = tmdb_kind_of(row["tmdb_kind"] if "tmdb_kind" in row.keys() else None)
+                    rl.wait()
+                    m = tmdb_get(key, row["tmdb_id"], kind, append=tmdb_credits_append(kind))
+                    credits = (m or {}).get("credits") or {}
+                    names = tmdb_cast_names(credits)
+                    existing = row["cast_"] or ""
+                    merged = merge_cast_names(", ".join(names), existing) if names else existing
+                    sets = {"cast_full_checked": 1}
+                    if names and merged and merged != existing:
+                        sets["cast_"] = merged
+                        sets["updated_at"] = time.time()
+                        FCJ["updated"] += 1
+                    else:
+                        FCJ["skipped_same"] += 1
+                    if "cast_roles" not in ed and credits:
+                        try: cur_roles = json.loads(row["cast_roles"] or "{}") or {}
+                        except Exception: cur_roles = {}
+                        use = split_people(sets.get("cast_", existing))
+                        incoming = merge_cast_roles(
+                            cast_roles_for_names(credits, use, tmdb_ids_for_cast_names(c, use)),
+                            cast_roles_from_credits(credits),
+                        )
+                        roles = merge_cast_roles(cur_roles, incoming, only_names=use or None, replace_crewish=True)
+                        if roles != cur_roles:
+                            sets["cast_roles"] = json.dumps(roles, ensure_ascii=False)
+                            sets["cast_roles_checked"] = 1
+                    c.execute(f"UPDATE films SET {','.join(k+'=?' for k in sets)} WHERE id=?",
+                              list(sets.values()) + [fid])
+                    c.commit()
+                except urllib.error.HTTPError as e:
+                    if e.code == 401:
+                        FCJ["error"] = "TMDB rejected the API key (401)"; break
+                    if e.code == 429:
+                        time.sleep(5)
+                    FCJ["errors"] += 1
+                except Exception as ex:
+                    FCJ["errors"] += 1
+                    if FCJ["errors"] >= 8 and FCJ["updated"] == 0:
+                        FCJ["error"] = f"Stopped after repeated failures: {ex}"[:200]
+                        break
+                FCJ["done"] += 1
+            if not FCJ.get("cancel") and not FCJ.get("error") and not _fullcast_pending(c):
+                db.set_setting(c, "fullcast_backfill_done", time.time()); c.commit()
+        except Exception as ex:
+            FCJ["error"] = str(ex)[:200]
+        finally:
+            FCJ.update(running=False, phase="done", finished=time.time()); c.close()
+    FCJ.update(running=True, error=None, cancel=False)
+    if sync:
+        work()
+    else:
+        threading.Thread(target=work, daemon=True).start()
+
+@app.get("/api/fullcast/job")
+def fullcast_job_status():
+    c = C()
+    pending = len(_fullcast_pending(c))
+    hand = _fullcast_hand_count(c)
+    with_tmdb = c.execute(
+        "SELECT COUNT(*) FROM films f WHERE f.tmdb_id IS NOT NULL AND TRIM(CAST(f.tmdb_id AS TEXT))!='' "
+        "AND COALESCE(f.kind,'')!='scene' AND f.id IN (SELECT film_id FROM files)"
+    ).fetchone()[0]
+    return jsonify(dict(FCJ, pending=pending, hand_edited=hand, with_tmdb=with_tmdb))
+
+@app.post("/api/fullcast/job")
+def fullcast_job_start():
+    c = C(); key = db.get_setting(c, "tmdb_key", "") or ""
+    body = request.get_json(silent=True) or {}
+    if body.get("cancel"):
+        FCJ["cancel"] = True
+        return jsonify(dict(FCJ, cancelled=True))
+    db.set_setting(c, "fullcast_backfill_started", time.time())
+    db.set_setting(c, "fullcast_backfill_done", None)
+    c.commit()
+    if not FCJ.get("running"):
+        run_fullcast_job(key)
+    return jsonify(FCJ)
+
 if "pytest" not in __import__("sys").modules:
     try:
         _c = C()
         if db.get_setting(_c, "cast_roles_backfill_started", None) and not db.get_setting(_c, "cast_roles_backfill_done", None):
             run_cast_roles_job(db.get_setting(_c, "tmdb_key", "") or "", wait=60)
+        if db.get_setting(_c, "fullcast_backfill_started", None) and not db.get_setting(_c, "fullcast_backfill_done", None):
+            run_fullcast_job(db.get_setting(_c, "tmdb_key", "") or "", wait=60)
         _c.close()
     except Exception:
         pass
@@ -3703,6 +3843,12 @@ def apply_imdb_page(c, fid, data, keep=(), dry_run=False):
         lock = set(lock) | {"poster"}
     if is_review(c, fid):
         incoming.pop("poster", None)
+    if "cast_" in incoming and "cast_" not in lock:
+        merged = merge_cast_names((row["cast_"] if row else None) or "", incoming.get("cast_"))
+        if merged:
+            incoming["cast_"] = merged
+        else:
+            incoming.pop("cast_", None)
     upd = {k: v for k, v in incoming.items() if v not in (None, "") and k not in lock and k not in TMDB_NEVER}
     if "cast_roles" not in lock and data.get("cast_roles"):
         try: cur_roles = json.loads((row["cast_roles"] if row else None) or "{}") or {}
