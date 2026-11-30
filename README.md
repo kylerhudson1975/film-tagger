@@ -69,7 +69,7 @@ Critic scores, IMDb-checked years, TV miniseries as films, person renames, a pho
 
 ### 🆔 IMDb id on every film
 - The Edit window has an **IMDb id** field in every library, validated (`tt` + digits, or paste any imdb.com link) and shown as a link to the IMDb page.
-- **Load** next to the IMDb id (movies and Classic Porn, not scenes) looks the film up on TMDB by that id first. If TMDB has it, details load the same way as the TMDB Load button (including a rename to `Title (Year)` when that path would). If TMDB has no match, title, year, release date, runtime, directors, cast (with character names when IMDb shows them) and poster are read from IMDb's public title page. Hand-edited fields and a custom poster are left alone.
+- **Load** next to the IMDb id (movies and Classic Porn, not scenes) looks the film up on TMDB by that id first. If TMDB has it, details load the same way as the TMDB Load button (including a rename to `Title (Year)` when that path would). If TMDB has no match, title, year, release date, runtime, directors, cast (with character names when IMDb shows them) and poster are read from IMDb's public title page (JSON-LD, then `__NEXT_DATA__`, then og:/title tags), or the mobile or credits page. If IMDb serves a bot-check interstitial instead of the title page, Load uses IMDb's public suggestion feed for the title, year and billed names. Hand-edited fields and a custom poster are left alone.
 - New TMDB matches store the IMDb id only when the TMDB match is solid and IMDb's own title agrees — never from a title-only search. **Fill missing IMDb ids** (Library & Settings) backfills the rest of the library in the background.
 - An id you type by hand is locked: TMDB refreshes and backfills never overwrite it.
 

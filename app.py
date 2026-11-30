@@ -3802,6 +3802,7 @@ def imdb_apply(fid):
     _upd, filled, kept = apply_imdb_page(c, fid, data, keep=keep, dry_run=dry)
     extra = dict(source="imdb", imdb_id=iid, tmdb_id=None, tmdb_kind=None, filled=list(filled),
                  fields=filled, kept=kept, dry_run=dry)
+    if data.get("via"): extra["via"] = data["via"]
     if tmdb_note: extra["tmdb_note"] = tmdb_note
     if dry:
         return jsonify(extra)

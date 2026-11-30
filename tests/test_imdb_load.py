@@ -39,6 +39,11 @@ CREDITS_HTML = """<html><script id="__NEXT_DATA__" type="application/json">{"pro
  ]}]
 }}}}</script></html>"""
 
+FIX = os.path.join(HERE, "fixtures")
+CHALLENGE_HTML = open(os.path.join(FIX, "imdb_waf_challenge_tt0393653.html"), encoding="utf-8").read()
+OG_HTML = open(os.path.join(FIX, "imdb_og_only.html"), encoding="utf-8").read()
+SUGGEST_JSON = open(os.path.join(FIX, "imdb_suggestion_tt0393653.json"), encoding="utf-8").read()
+
 FIND_HITS = {"tt1111111", "tt0111111"}
 
 
@@ -187,6 +192,53 @@ class ImdbLoad(unittest.TestCase):
         self.assertEqual(r.status_code, 404)
 
 
+    def test_waf_challenge_uses_suggestion_fixture(self):
+        def get(url):
+            if "suggestion" in url:
+                return SUGGEST_JSON
+            return {"status": 202, "body": CHALLENGE_HTML}
+        imdbload.fetch_url = get
+        j = self.post({"imdb_id": "tt0393653"})
+        self.assertEqual(j["source"], "imdb")
+        self.assertEqual(j.get("via"), "imdb_suggest")
+        f = self.film()
+        self.assertEqual(f["title"], "Rockin' Erotica")
+        self.assertEqual(f["year"], 1987)
+        self.assertIn("Bunny Bleu", f["cast_"] or "")
+        self.assertIn("Kimberly Carson", f["cast_"] or "")
+        self.assertEqual(f["director"], "My Director")  # locked
+        self.assertEqual(f["mpaa"], "X")
+        self.assertEqual(f["custom_poster"], "custom.jpg")
+        self.assertFalse(f.get("tmdb_id"))
+        self.assertEqual(self.renames, [])
+
+    def test_waf_challenge_without_suggestion_names_bot_check(self):
+        def get(url):
+            return {"status": 202, "body": CHALLENGE_HTML}
+        imdbload.fetch_url = get
+        r = self.cl.post(f"/api/films/{self.fid}/imdb", json={"imdb_id": "tt0393653"})
+        self.assertEqual(r.status_code, 502)
+        err = r.get_json()["error"]
+        self.assertIn("bot check", err)
+        self.assertNotIn("layout may have changed", err)
+        self.assertEqual(self.film()["title"], "Placeholder")
+
+    def test_og_meta_and_title_tag_when_json_ld_missing(self):
+        def get(url):
+            if "suggestion" in url:
+                return "{}"
+            if "fullcredits" in url:
+                return {"status": 202, "body": CHALLENGE_HTML}
+            return OG_HTML
+        imdbload.fetch_url = get
+        j = self.post({"imdb_id": "tt0393653", "dry_run": True})
+        self.assertEqual(j["source"], "imdb")
+        self.assertEqual(j["fields"]["title"], "Rockin' Erotica")
+        self.assertEqual(j["fields"]["year"], 1987)
+        self.assertNotIn("poster", j["fields"])  # custom_poster is locked
+        self.assertEqual(self.film()["title"], "Placeholder")  # dry_run
+
+
 class ImdbParse(unittest.TestCase):
     def test_duration(self):
         self.assertEqual(imdbload.parse_duration("PT1H14M"), 74)
@@ -208,6 +260,24 @@ class ImdbParse(unittest.TestCase):
     def test_accepts_url(self):
         self.assertEqual(__import__("imdbyears").parse_imdb_id("https://www.imdb.com/title/tt0275330/"), "tt0275330")
         self.assertEqual(__import__("imdbyears").parse_imdb_id("tt0275330"), "tt0275330")
+
+
+
+class ImdbParseMore(unittest.TestCase):
+    def test_challenge_fixture_detected(self):
+        self.assertTrue(imdbload.is_challenge(CHALLENGE_HTML, 202))
+        self.assertEqual(imdbload.page_kind({"status": 202, "body": CHALLENGE_HTML}), "challenged")
+
+    def test_og_fixture(self):
+        d = imdbload.parse_imdb_html(OG_HTML, None, "tt0393653")
+        self.assertEqual(d["title"], "Rockin' Erotica")
+        self.assertEqual(d["year"], 1987)
+
+    def test_suggestion_fixture(self):
+        d = imdbload.parse_suggestion(SUGGEST_JSON, "tt0393653")
+        self.assertEqual(d["title"], "Rockin' Erotica")
+        self.assertIn("Bunny Bleu", d["cast_"])
+        self.assertIsNone(imdbload.parse_suggestion(SUGGEST_JSON, "tt0000001").get("title"))
 
 
 if __name__ == "__main__":

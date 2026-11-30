@@ -1,31 +1,158 @@
 """Load film details from an IMDb id: try TMDB /find first, else parse IMDb's public title page.
 
 No IMDb API key. fetch_url() is replaced in tests. Never downloads poster images."""
-import json, re, urllib.error, urllib.request
+import html as htmlmod, io, json, re, urllib.error, urllib.request
 
 import imdbyears as imdbmod
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/120.0.0.0 Safari/537.36")
+      "Chrome/131.0.0.0 Safari/537.36")
 TITLE_URL = "https://www.imdb.com/title/{id}/"
+MOBILE_URL = "https://m.imdb.com/title/{id}/"
 CREDITS_URL = "https://www.imdb.com/title/{id}/fullcredits/"
+SUGGEST_URL = "https://v2.sg.media-imdb.com/suggestion/t/{id}.json"
+BROWSER_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "identity",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+}
+JSON_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://www.imdb.com",
+    "Referer": "https://www.imdb.com/",
+}
+_CHALLENGE = ("challenge-container", "awsWafCookieDomainList", "AwsWafIntegration",
+              "token.awswaf.com", "gokuProps")
 
 _ISO_DUR = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", re.I)
 _NEXT = re.compile(r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.I | re.S)
 _LD = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.I | re.S)
 
 
+def fetch_page(url, timeout=20, headers=None):
+    """GET a URL and return {status, url, body}. HTTP errors become a result, not a raise.
+    Network failures (timeout, DNS) still raise."""
+    req = urllib.request.Request(url, headers=headers or BROWSER_HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            charset = r.headers.get_content_charset() if hasattr(r, "headers") else None
+            return {"status": getattr(r, "status", None) or r.getcode() or 200,
+                    "url": r.geturl(), "body": raw.decode(charset or "utf-8", "replace")}
+    except urllib.error.HTTPError as e:
+        raw = e.read() if e.fp else b""
+        return {"status": e.code, "url": url, "body": raw.decode("utf-8", "replace")}
+
+
 def fetch_url(url, timeout=20):
-    """GET a URL and return the decoded body. Raises URLError/HTTPError/OSError."""
-    req = urllib.request.Request(url, headers={
-        "User-Agent": UA,
-        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.8",
-    })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-        ctype = r.headers.get_content_charset() if hasattr(r, "headers") else None
-        return raw.decode(ctype or "utf-8", "replace")
+    """GET a URL and return the decoded body. Raises URLError/HTTPError/OSError.
+    HTTP 202 (IMDb's WAF interstitial) is returned as a body, not raised."""
+    p = fetch_page(url, timeout)
+    if p["status"] and p["status"] >= 400 and p["status"] != 202:
+        raise urllib.error.HTTPError(url, p["status"], "Error", None,
+                                    io.BytesIO((p["body"] or "").encode("utf-8", "replace")))
+    return p["body"]
+
+
+def as_page(val, url=""):
+    """Normalize a get() result: a body string, or {status,url,body}."""
+    if isinstance(val, dict) and "body" in val:
+        return {"status": val.get("status") or 200, "url": val.get("url") or url, "body": val.get("body") or ""}
+    return {"status": 200, "url": url, "body": val or ""}
+
+
+def is_challenge(html, status=None):
+    """True when the body (or a 202) is IMDb/AWS WAF's JS bot check, not a title page."""
+    if status == 202:
+        return True
+    text = html or ""
+    if any(m in text for m in _CHALLENGE):
+        return True
+    low = text.lower()
+    return "javascript is disabled" in low and "not a robot" in low
+
+
+def page_kind(page):
+    status = page.get("status")
+    body = page.get("body") or ""
+    if status == 404:
+        return "not_found"
+    if is_challenge(body, status):
+        return "challenged"
+    if status and status >= 400:
+        return "http_error"
+    if not body.strip():
+        return "empty"
+    return "ok"
+
+
+def _meta_content(html, *names):
+    q = "[" + chr(34) + chr(39) + "]"
+    notq = "[^" + chr(34) + chr(39) + "]+"
+    for name in names:
+        n = re.escape(name)
+        pats = [
+            r"<meta[^>]+(?:property|name)=" + q + n + q + r"[^>]*content=" + q + "(" + notq + ")",
+            r"<meta[^>]+content=" + q + "(" + notq + ")" + q + r"[^>]*(?:property|name)=" + q + n + q,
+        ]
+        for pat in pats:
+            m = re.search(pat, html or "", re.I)
+            if m:
+                return htmlmod.unescape(m.group(1)).strip()
+    return None
+
+
+_TITLE_YEAR = re.compile(
+    r"^(?P<title>.+?)\s*\(\s*(?:(?:Video|TV Movie|TV Series|TV Mini-?Series|TV Mini Series|"
+    r"TV Special|TV Episode|Short|Video Game|Music Video|Podcast Episode)\s+)?"
+    r"(?P<year>\d{4})(?:[–\-]\d{2,4})?\s*\)(?:\s*[-–|:]\s*IMDb)?\s*$",
+    re.I)
+
+
+def _split_title_year(s):
+    """'Rockin' Erotica (Video 1987) - IMDb' -> (title, year)."""
+    if not s: return None, None
+    s = htmlmod.unescape(s).strip()
+    s = re.sub(r"\s+", " ", s)
+    m = _TITLE_YEAR.match(s)
+    if m:
+        title = m.group("title").strip(" -–|")
+        return (title or None), int(m.group("year"))
+    if s.lower().endswith(" - imdb"):
+        s = s[: s.lower().rfind(" - imdb")].strip()
+        m = _TITLE_YEAR.match(s)
+        if m:
+            return (m.group("title").strip() or None), int(m.group("year"))
+        return (s or None), None
+    return (s or None), None
+
+
+def parse_og_and_title(html):
+    """og: meta tags and the <title> tag: title, year, poster URL (never fetched)."""
+    out = {}
+    og_title = _meta_content(html, "og:title", "twitter:title")
+    mtitle = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+    title_tag = htmlmod.unescape(re.sub(r"\s+", " ", mtitle.group(1))).strip() if mtitle else None
+    for raw in (og_title, title_tag):
+        title, year = _split_title_year(raw) if raw else (None, None)
+        if title and title.lower() != "imdb" and not out.get("title"):
+            out["title"] = title
+        if year and not out.get("year"):
+            out["year"] = year
+            out["release_date"] = str(year)
+        if out.get("title") and out.get("year"):
+            break
+    img = _image_url(_meta_content(html, "og:image", "twitter:image", "og:image:url"))
+    if img:
+        out["poster"] = img
+    return out
 
 
 def parse_duration(val):
@@ -269,30 +396,159 @@ def parse_imdb_html(title_html, credits_html=None, imdb_id=None):
                 if name and ch and name not in out["cast_roles"]:
                     out["cast_roles"][name] = ch
 
+    # og: / <title> last: used when JSON-LD and __NEXT_DATA__ are missing
+    for blob in (title_html, credits_html):
+        if not blob: continue
+        og = parse_og_and_title(blob)
+        if og.get("title") and not out["title"]: out["title"] = og["title"]
+        if og.get("year") and not out["year"]:
+            out["year"] = og["year"]
+            if og.get("release_date") and not out["release_date"]:
+                out["release_date"] = og["release_date"]
+        if og.get("poster") and not out["poster"]: out["poster"] = og["poster"]
+
     if out["cast_roles"] and not out["cast_"]:
         out["cast_"] = ", ".join(list(out["cast_roles"].keys())[:20])
     return out
 
 
+def _has_details(data):
+    return bool(data and (data.get("title") or data.get("year") or data.get("cast_")))
+
+
+def _merge_imdb(base, extra):
+    """Copy missing fields from extra into base. Merge cast_roles."""
+    if not extra: return base
+    for k, v in extra.items():
+        if k == "cast_roles":
+            roles = dict(base.get("cast_roles") or {})
+            roles.update(v or {})
+            base["cast_roles"] = roles
+            continue
+        if k in ("imdb_id", "via"): continue
+        if v not in (None, "", {}) and not base.get(k):
+            base[k] = v
+    return base
+
+
+def _get_page(get, url):
+    try:
+        return as_page(get(url), url), None
+    except urllib.error.HTTPError as e:
+        raw = b""
+        try: raw = e.read() if e.fp else b""
+        except Exception: pass
+        return {"status": e.code, "url": url, "body": raw.decode("utf-8", "replace")}, None
+    except Exception as e:
+        return None, e
+
+
+def parse_suggestion(raw, imdb_id):
+    """v2.sg.media-imdb.com suggestion JSON (or JSONP) -> title, year, billed names, poster URL."""
+    if not raw: return {}
+    s = raw.strip() if isinstance(raw, str) else raw
+    if not s: return {}
+    if isinstance(s, bytes):
+        s = s.decode("utf-8", "replace")
+    if s.startswith("imdb$") or (s and not s.startswith("{") and "(" in s[:80]):
+        s = s[s.find("(") + 1: s.rfind(")")]
+    try: data = json.loads(s)
+    except Exception: return {}
+    want = (imdb_id or "").lower()
+    for item in data.get("d") or []:
+        if not isinstance(item, dict): continue
+        if str(item.get("id") or "").lower() != want: continue
+        out = {}
+        if item.get("l"): out["title"] = str(item["l"]).strip()
+        if item.get("y") not in (None, ""):
+            try:
+                out["year"] = int(item["y"])
+                out["release_date"] = str(int(item["y"]))
+            except (TypeError, ValueError): pass
+        if item.get("s"): out["cast_"] = str(item["s"]).strip()
+        img = _image_url((item.get("i") or {}) if isinstance(item.get("i"), dict) else item.get("i"))
+        if img: out["poster"] = img
+        return out
+    return {}
+
+
 def fetch_imdb_title(imdb_id, get=None):
-    """Fetch the public title (and fullcredits) pages. Returns (data, error_or_None)."""
+    """Fetch details for an IMDb id. Tries the title page, m.imdb.com, /fullcredits,
+    then IMDb's public suggestion feed (which is not behind the AWS WAF check).
+    Returns (data, error_or_None)."""
     iid = imdbmod.parse_imdb_id(imdb_id)
     if not iid: return None, "Enter an IMDb id (tt1234567) or paste an imdb.com/title/… link"
     get = get or fetch_url
-    try:
-        title_html = get(TITLE_URL.format(id=iid))
-    except urllib.error.HTTPError as e:
-        if e.code == 404: return None, f"IMDb has no title {iid}"
-        return None, f"IMDb returned an error ({e.code}). Try again in a moment, or load from TMDB if it has this film."
-    except Exception as e:
-        return None, f"Could not reach IMDb: {e}"
-    credits_html = None
-    try:
-        credits_html = get(CREDITS_URL.format(id=iid))
-    except Exception:
-        credits_html = None  # characters are optional; the title page is enough
-    data = parse_imdb_html(title_html, credits_html, iid)
-    if not data.get("title") and not data.get("year") and not data.get("cast_"):
-        return None, "Could not read title details from the IMDb page (the page layout may have changed)."
+    kinds = []
+    last_http = None
+    title_html = credits_html = None
+
+    def pull(url):
+        nonlocal last_http
+        page, err = _get_page(get, url)
+        if err: return None, err
+        last_http = page.get("status")
+        kinds.append(page_kind(page))
+        return page, None
+
+    page, err = pull(TITLE_URL.format(id=iid))
+    if err and not isinstance(err, urllib.error.HTTPError):
+        # network error on the first request: still try other sources below
+        kinds.append("network")
+        page = None
+        first_err = err
+    else:
+        first_err = err
+    if page:
+        kind = page_kind(page)
+        if kind == "ok":
+            title_html = page["body"]
+        # 404 on www: still try other sources (suggestion may have the title)
+
+    if not title_html or not _has_details(parse_imdb_html(title_html, None, iid)):
+        mpage, merr = pull(MOBILE_URL.format(id=iid))
+        if mpage and page_kind(mpage) == "ok" and (mpage.get("body") or "") != (title_html or ""):
+            if not title_html or is_challenge(title_html):
+                title_html = mpage["body"]
+            elif not _has_details(parse_imdb_html(title_html, None, iid)):
+                title_html = mpage["body"]
+
+    cpage, cerr = pull(CREDITS_URL.format(id=iid))
+    if cpage and page_kind(cpage) == "ok":
+        credits_html = cpage["body"]
+        if not title_html or is_challenge(title_html or ""):
+            # credits page can also carry og:title / JSON-LD
+            if _has_details(parse_imdb_html(cpage["body"], None, iid)):
+                title_html = title_html or cpage["body"]
+
+    data = parse_imdb_html(title_html, credits_html, iid) if (title_html or credits_html) else         dict(imdb_id=iid, title=None, original_title=None, year=None, release_date=None,
+             runtime=None, director=None, cast_=None, cast_roles={}, poster=None)
+    via = "imdb_page" if _has_details(data) else None
+
+    if not _has_details(data) or not data.get("title") or not data.get("year"):
+        sug_page, sug_err = _get_page(get, SUGGEST_URL.format(id=iid))
+        if not sug_err and sug_page:
+            # suggestion is JSON; treat 200 JSON as ok even if page_kind would call HTML empty of tags
+            if (sug_page.get("status") or 200) < 400 and sug_page.get("body"):
+                sug = parse_suggestion(sug_page["body"], iid)
+                if sug:
+                    _merge_imdb(data, sug)
+                    via = "imdb_page+suggest" if via else "imdb_suggest"
+
     data["imdb_id"] = iid
-    return data, None
+    if via: data["via"] = via
+    if _has_details(data):
+        return data, None
+
+    # Nothing usable. Name the real cause.
+    if "not_found" in kinds and not any(k == "ok" for k in kinds) and last_http == 404:
+        return None, f"IMDb has no title {iid}"
+    if "challenged" in kinds or (first_err is None and is_challenge(title_html or "", last_http)):
+        return None, ("IMDb blocked the title page with a bot check, so its details could not be read. "
+                      "Tried the mobile page, the credits page, and IMDb's suggestion feed.")
+    if "http_error" in kinds and last_http:
+        return None, (f"IMDb returned an error ({last_http}). Try again in a moment, "
+                      "or load from TMDB if it has this film.")
+    if first_err:
+        return None, f"Could not reach IMDb: {first_err}"
+    return None, "Could not read title details from the IMDb page (the page layout may have changed)."
