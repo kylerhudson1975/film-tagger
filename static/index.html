@@ -1303,13 +1303,15 @@ async function loadImdbId(id){
  if(!(await saveWithTmdb(id,false)))return;
  try{
   const r=await api(`/api/films/${id}/imdb`,{method:'POST',body:{imdb_id:iid,keep:ch}});
-  const src=r.source==='tmdb'?'TMDB (via IMDb id)':'IMDb';
+  const src=r.source==='tmdb'?'TMDB (via IMDb id)':r.source==='iafd'?'IAFD':r.source==='imdb+iafd'?'IMDb and IAFD':'IMDb';
   const filled=(r.filled||[]).join(', ');
   const kept=(r.kept||[]).length?` · kept your edits: ${r.kept.join(', ')}`:'';
-  const note=r.tmdb_note?` · ${r.tmdb_note}`:'';
+  const note=(r.tmdb_note?` · ${r.tmdb_note}`:'')+(r.iafd_note?` · ${r.iafd_note}`:'');
+  const cands=(r.iafd_candidates||[]).map(c=>`${esc(c.title||'')} (${esc(c.year||'?')})`).join('; ');
+  if(cands) setMsg('IAFD candidates: '+cands, r.iafd_status==='uncertain');
   const text=`Loaded from ${src}`+(filled?` · filled ${filled}`:'')+kept+note;
   toast(text);if(r.rename_note){toast(r.rename_note);if(/could not be renamed|Not renamed|Name collision|not reachable|in use|library folder/i.test(r.rename_note))alert(r.rename_note)}
-  reload();refreshMeta();openFilm(id);
+  if((r.filled||[]).length || r.source==='tmdb' || r.source==='imdb' || r.source==='imdb+iafd' || r.source==='iafd'){reload();refreshMeta();openFilm(id)}
  }catch(e){
   const m=(e&&(e.error||e.message))||'IMDb load failed';
   setMsg(esc(m),true);toast(m);

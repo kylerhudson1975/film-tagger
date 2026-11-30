@@ -11,6 +11,7 @@ import mkvtag
 import metacritic as mcmod
 import imdbyears as imdbmod
 import imdbload
+import iafdload
 
 APP_VERSION = "1.4.3"  # keep in sync with installer/FilmTagger.nsi APPVER
 REPO = "kylerhudson1975/film-tagger"
@@ -3721,6 +3722,58 @@ def apply_imdb_page(c, fid, data, keep=(), dry_run=False):
         c.execute(f"UPDATE films SET {','.join(k+'=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
     return upd, filled, kept
 
+
+def _is_blank(v):
+    return v in (None, "") or (isinstance(v, str) and not str(v).strip())
+
+def merge_cast_names(*parts):
+    """Join person lists, existing first, without case-insensitive duplicates."""
+    seen, out = set(), []
+    for part in parts:
+        for n in split_people(part):
+            k = " ".join(n.split()).casefold()
+            if not k or k in seen: continue
+            seen.add(k); out.append(n)
+    return ", ".join(out)
+
+def apply_iafd_blanks(c, fid, data, keep=(), dry_run=False, already=None):
+    """Fill only blank, unlocked fields from a confident IAFD match. Never posters.
+    Cast is merged with names already on the film (no duplicates)."""
+    already = dict(already or {})
+    allow = ("title", "year", "release_date", "runtime", "director", "cast_", "studio", "user_akas")
+    incoming = {}
+    if data.get("title"): incoming["title"] = db.strip_title_quotes(data["title"])
+    if data.get("year"): incoming["year"] = int(data["year"])
+    if data.get("release_date"): incoming["release_date"] = data["release_date"]
+    if data.get("runtime"): incoming["runtime"] = int(data["runtime"])
+    if data.get("director"): incoming["director"] = data["director"]
+    if data.get("cast_"): incoming["cast_"] = data["cast_"]
+    if data.get("studio"): incoming["studio"] = db.canon_studio(data["studio"], c)
+    if data.get("user_akas"): incoming["user_akas"] = data["user_akas"]
+    ed, lock = _film_locks(c, fid, keep)
+    # year/release_date already lock together in _film_locks
+    cols = "title, year, release_date, runtime, director, cast_, studio, user_akas, custom_poster, poster, edited_fields"
+    row = c.execute(f"SELECT {cols} FROM films WHERE id=?", (fid,)).fetchone()
+    def cur(k):
+        if k in already: return already[k]
+        return row[k] if row else None
+    upd = {}
+    for k, v in incoming.items():
+        if k not in allow or v in (None, "") or k in lock: continue
+        if k == "cast_":
+            merged = merge_cast_names(cur("cast_"), v)
+            if merged and merged != (cur("cast_") or ""):
+                upd[k] = merged
+        elif _is_blank(cur(k)):
+            upd[k] = v
+    filled, kept = _imdb_report(incoming, upd, lock)
+    if dry_run:
+        return upd, filled, kept
+    if upd:
+        upd["updated_at"] = time.time()
+        c.execute(f"UPDATE films SET {','.join(k+'=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
+    return upd, filled, kept
+
 def tmdb_find_by_imdb(key, imdb_id):
     """TMDB /find by IMDb id. Prefer a movie result, else TV. Returns (tmdb_id, kind) or (None, None)."""
     r = tmdb(f"find/{imdb_id}", key, external_source="imdb_id", include_adult="true") or {}
@@ -3796,17 +3849,46 @@ def imdb_apply(fid):
         if mkv: extra["mkv"] = mkv
         return _film_json(fid, extra)
     data, err = imdbload.fetch_imdb_title(iid)
-    if err:
-        status = 404 if "has no title" in err else 502
-        return jsonify(error=err), status
-    _upd, filled, kept = apply_imdb_page(c, fid, data, keep=keep, dry_run=dry)
-    extra = dict(source="imdb", imdb_id=iid, tmdb_id=None, tmdb_kind=None, filled=list(filled),
-                 fields=filled, kept=kept, dry_run=dry)
-    if data.get("via"): extra["via"] = data["via"]
+    row = c.execute("SELECT title, year FROM films WHERE id=?", (fid,)).fetchone()
+    q_title = ((data or {}).get("title") or (row["title"] if row else "") or "").strip()
+    q_year = (data or {}).get("year") or (row["year"] if row else None)
+    upd, filled, kept = {}, {}, []
+    if data:
+        upd, filled, kept = apply_imdb_page(c, fid, data, keep=keep, dry_run=True)
+    extra = dict(source="imdb" if data else None, imdb_id=iid, tmdb_id=None, tmdb_kind=None,
+                 filled=list(filled), fields=dict(filled), kept=list(kept), dry_run=dry)
+    if data and data.get("via"): extra["via"] = data["via"]
     if tmdb_note: extra["tmdb_note"] = tmdb_note
+    iafd_data = None
+    if db.is_classic_porn(c, fid):
+        iafd_data, iafd_note, iafd_cands, iafd_status = iafdload.lookup(q_title, q_year)
+        extra["iafd_status"] = iafd_status
+        if iafd_cands: extra["iafd_candidates"] = iafd_cands
+        if iafd_note: extra["iafd_note"] = iafd_note
+        if iafd_status == "ok" and iafd_data:
+            u2, f2, k2 = apply_iafd_blanks(c, fid, iafd_data, keep=keep, dry_run=True, already=upd)
+            filled = dict(filled, **f2)
+            kept = list(dict.fromkeys(list(kept) + list(k2)))
+            upd = dict(upd, **u2)
+            extra.update(filled=list(filled), fields=filled, kept=kept,
+                         source=("imdb+iafd" if data else "iafd"), iafd_via="iafd")
+    if not data and extra.get("iafd_status") not in ("ok", "uncertain"):
+        if extra.get("iafd_status") == "blocked":
+            return jsonify(error=extra.get("iafd_note") or err or "IAFD blocked the request"), 502
+        if err:
+            status = 404 if "has no title" in err else 502
+            return jsonify(error=err), status
+        return jsonify(error=extra.get("iafd_note") or "No details found"), 502
+    if not extra.get("source"):
+        extra["source"] = "iafd" if extra.get("iafd_status") in ("ok", "uncertain") else "imdb"
     if dry:
         return jsonify(extra)
-    c.commit()
+    if data:
+        apply_imdb_page(c, fid, data, keep=keep, dry_run=False)
+    if iafd_data and extra.get("iafd_status") == "ok":
+        apply_iafd_blanks(c, fid, iafd_data, keep=keep, dry_run=False)
+    if data or (iafd_data and extra.get("iafd_status") == "ok"):
+        c.commit()
     return _film_json(fid, extra)
 
 # ---------- backup ----------
