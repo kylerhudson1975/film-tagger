@@ -4,7 +4,7 @@ import json, os, sys, tempfile, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 FIX = os.path.join(HERE, "fixtures")
 TMP = tempfile.mkdtemp(); os.environ["FILMTAGGER_DB"] = os.path.join(TMP, "test.db"); sys.path.insert(0, ROOT)
-import db, iafdload, imdbload, app as A
+import db, iafdload, imdbload, afdbload, app as A
 
 SEARCH_HTML = open(os.path.join(FIX, "iafd_search_rockin.html"), encoding="utf-8").read()
 TITLE_HTML = open(os.path.join(FIX, "iafd_title_rockin_1987.html"), encoding="utf-8").read()
@@ -40,12 +40,13 @@ def fake_iafd_blocked(url):
 class IafdLoad(unittest.TestCase):
     def setUp(self):
         self._tmdb, self._after = A.tmdb, A.after_movie_apply
-        self._imdb, self._iafd = imdbload.fetch_url, iafdload.fetch_url
+        self._imdb, self._iafd, self._afdb = imdbload.fetch_url, iafdload.fetch_url, afdbload.fetch_url
         A.tmdb = fake_tmdb
         self.renames = []
         A.after_movie_apply = lambda c, fid: (self.renames.append(fid), None)[1] or (None, None)
         imdbload.fetch_url = fake_imdb
         iafdload.fetch_url = fake_iafd
+        afdbload.fetch_url = lambda url, data=None, timeout=20: {"status": 200, "body": "<html><title>adult film database</title><div>Title Results</div></html>"}
         c = db.connect(); db.set_setting(c, "tmdb_key", "test")
         self.fid = c.execute(
             "INSERT INTO films(title,year,runtime,director,cast_,mpaa,imdb_id,edited_fields,added_at,updated_at)"
@@ -58,7 +59,7 @@ class IafdLoad(unittest.TestCase):
 
     def tearDown(self):
         A.tmdb, A.after_movie_apply = self._tmdb, self._after
-        imdbload.fetch_url, iafdload.fetch_url = self._imdb, self._iafd
+        imdbload.fetch_url, iafdload.fetch_url, afdbload.fetch_url = self._imdb, self._iafd, self._afdb
 
     def film(self):
         return self.cl.get(f"/api/films/{self.fid}").get_json()

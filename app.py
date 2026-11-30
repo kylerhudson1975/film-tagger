@@ -12,6 +12,7 @@ import metacritic as mcmod
 import imdbyears as imdbmod
 import imdbload
 import iafdload
+import afdbload
 
 APP_VERSION = "1.4.3"  # keep in sync with installer/FilmTagger.nsi APPVER
 REPO = "kylerhudson1975/film-tagger"
@@ -3774,6 +3775,19 @@ def apply_iafd_blanks(c, fid, data, keep=(), dry_run=False, already=None):
         c.execute(f"UPDATE films SET {','.join(k+'=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
     return upd, filled, kept
 
+
+def _record_sources(field_sources, filled_dict, src):
+    """Note which Load source first filled, or later merged into, each field."""
+    for k in filled_dict:
+        prev = field_sources.get(k)
+        if prev and src not in prev.split("+"):
+            field_sources[k] = prev + "+" + src
+        elif not prev:
+            field_sources[k] = src
+
+def _join_sources(*parts):
+    return "+".join(p for p in parts if p)
+
 def tmdb_find_by_imdb(key, imdb_id):
     """TMDB /find by IMDb id. Prefer a movie result, else TV. Returns (tmdb_id, kind) or (None, None)."""
     r = tmdb(f"find/{imdb_id}", key, external_source="imdb_id", include_adult="true") or {}
@@ -3836,7 +3850,8 @@ def imdb_apply(fid):
             proposed = dict(proposed, imdb_id=iid)
         filled, kept = _imdb_report(proposed, applied, lock)
         extra = dict(source="tmdb", imdb_id=iid, tmdb_id=tid, tmdb_kind=kind, filled=list(filled),
-                     fields=filled, kept=kept, dry_run=dry)
+                     fields=filled, kept=kept, dry_run=dry,
+                     field_sources={k: "tmdb" for k in filled})
         if tmdb_note: extra["tmdb_note"] = tmdb_note
         if dry:
             return jsonify(extra)
@@ -3859,35 +3874,72 @@ def imdb_apply(fid):
                  filled=list(filled), fields=dict(filled), kept=list(kept), dry_run=dry)
     if data and data.get("via"): extra["via"] = data["via"]
     if tmdb_note: extra["tmdb_note"] = tmdb_note
-    iafd_data = None
+    field_sources = {k: "imdb" for k in filled}
+    iafd_data = afdb_data = None
     if db.is_classic_porn(c, fid):
         iafd_data, iafd_note, iafd_cands, iafd_status = iafdload.lookup(q_title, q_year)
         extra["iafd_status"] = iafd_status
         if iafd_cands: extra["iafd_candidates"] = iafd_cands
         if iafd_note: extra["iafd_note"] = iafd_note
+        iafd_new = {}
         if iafd_status == "ok" and iafd_data:
             u2, f2, k2 = apply_iafd_blanks(c, fid, iafd_data, keep=keep, dry_run=True, already=upd)
+            iafd_new = f2
             filled = dict(filled, **f2)
             kept = list(dict.fromkeys(list(kept) + list(k2)))
             upd = dict(upd, **u2)
-            extra.update(filled=list(filled), fields=filled, kept=kept,
-                         source=("imdb+iafd" if data else "iafd"), iafd_via="iafd")
-    if not data and extra.get("iafd_status") not in ("ok", "uncertain"):
-        if extra.get("iafd_status") == "blocked":
-            return jsonify(error=extra.get("iafd_note") or err or "IAFD blocked the request"), 502
+            _record_sources(field_sources, f2, "iafd")
+            extra.update(filled=list(filled), fields=filled, kept=kept, iafd_via="iafd")
+        afdb_data, afdb_note, afdb_cands, afdb_status = afdbload.lookup(q_title, q_year)
+        extra["afdb_status"] = afdb_status
+        if afdb_cands: extra["afdb_candidates"] = afdb_cands
+        if afdb_note: extra["afdb_note"] = afdb_note
+        afdb_new = {}
+        if afdb_status == "ok" and afdb_data:
+            u3, f3, k3 = apply_iafd_blanks(c, fid, afdb_data, keep=keep, dry_run=True, already=upd)
+            afdb_new = f3
+            filled = dict(filled, **f3)
+            kept = list(dict.fromkeys(list(kept) + list(k3)))
+            upd = dict(upd, **u3)
+            _record_sources(field_sources, f3, "afdb")
+            extra.update(filled=list(filled), fields=filled, kept=kept, afdb_via="afdb")
+            if not f3:
+                extra["afdb_note"] = (afdb_note + " " if afdb_note else "") + (
+                    "Adult Film Database also matched this title; nothing new to fill.")
+        extra["source"] = _join_sources(
+            "imdb" if data else None,
+            "iafd" if (iafd_status == "ok" and iafd_new) else None,
+            "afdb" if (afdb_status == "ok" and afdb_new) else None,
+        ) or extra.get("source")
+    if field_sources:
+        extra["field_sources"] = field_sources
+    iafd_st = extra.get("iafd_status")
+    afdb_st = extra.get("afdb_status")
+    catalog_ok = iafd_st in ("ok", "uncertain") or afdb_st in ("ok", "uncertain")
+    if not data and not catalog_ok:
+        if iafd_st == "blocked" or afdb_st == "blocked":
+            return jsonify(error=(extra.get("iafd_note") if iafd_st == "blocked" else None)
+                                 or extra.get("afdb_note") or err or "Lookup was blocked"), 502
         if err:
             status = 404 if "has no title" in err else 502
             return jsonify(error=err), status
-        return jsonify(error=extra.get("iafd_note") or "No details found"), 502
+        return jsonify(error=extra.get("iafd_note") or extra.get("afdb_note") or "No details found"), 502
     if not extra.get("source"):
-        extra["source"] = "iafd" if extra.get("iafd_status") in ("ok", "uncertain") else "imdb"
+        if iafd_st in ("ok", "uncertain"):
+            extra["source"] = "iafd"
+        elif afdb_st in ("ok", "uncertain"):
+            extra["source"] = "afdb"
+        else:
+            extra["source"] = "imdb"
     if dry:
         return jsonify(extra)
     if data:
         apply_imdb_page(c, fid, data, keep=keep, dry_run=False)
     if iafd_data and extra.get("iafd_status") == "ok":
         apply_iafd_blanks(c, fid, iafd_data, keep=keep, dry_run=False)
-    if data or (iafd_data and extra.get("iafd_status") == "ok"):
+    if afdb_data and extra.get("afdb_status") == "ok":
+        apply_iafd_blanks(c, fid, afdb_data, keep=keep, dry_run=False)
+    if data or (iafd_data and extra.get("iafd_status") == "ok") or (afdb_data and extra.get("afdb_status") == "ok"):
         c.commit()
     return _film_json(fid, extra)
 
