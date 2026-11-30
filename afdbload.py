@@ -5,7 +5,7 @@ If AFDB serves a 403 or a bot check, report it; do not try to bypass it.
 Search is a POST to /lookup.cfm (a GET lands on the generic title browse page).
 """
 import html as htmlmod, re, urllib.error, urllib.parse, urllib.request
-from iafdload import as_page, pick_match, title_key
+from iafdload import as_page, pick_match, query_titles, title_key
 
 SEARCH_URL = "https://www.adultfilmdatabase.com/lookup.cfm"
 TITLE_URL = "https://www.adultfilmdatabase.com/video/{id}/{slug}/"
@@ -211,37 +211,13 @@ def _get_page(get, url, data=None):
         return None, e
 
 
-def lookup(title, year=None, get=None):
-    """Search AFDB for title/year. Returns (data, note, candidates, status).
+def _brief(cands):
+    return [{"title": c["title"], "year": c.get("year"), "studio": c.get("studio"),
+             "url": c.get("url"), "id": c.get("id")} for c in cands]
 
-    status is 'ok', 'uncertain', 'blocked', 'none', or 'error'.
-    data is only set on a confident match. Never includes poster images.
-    """
-    title = (title or "").strip()
-    if not title:
-        return None, "No title to look up on Adult Film Database", [], "none"
-    get = get or fetch_url
-    page, err = _get_page(get, SEARCH_URL, data={"searchType": "All", "find": title})
-    if err:
-        return None, f"Could not reach Adult Film Database: {err}", [], "error"
-    if is_blocked(page):
-        code = page.get("status")
-        why = f"HTTP {code}" if code in (401, 403, 429, 503) else "a bot check"
-        return None, (f"Adult Film Database blocked the request ({why}). "
-                      "The details were not loaded. Try again later, or enter them by hand."), [], "blocked"
-    cands = parse_search(page.get("body") or "")
-    pick, status = pick_match(cands, title, year)
-    brief = [{"title": c["title"], "year": c.get("year"), "studio": c.get("studio"),
-              "url": c.get("url")} for c in cands]
-    if status != "ok":
-        if status == "uncertain":
-            desc = ", ".join(f"{c['title']} ({c['year'] or '?'})" for c in cands[:8]) or "no close title"
-            year_bit = f" for {year}" if year not in (None, "") else ""
-            return None, (f"Adult Film Database has more than one possible match{year_bit}, so nothing was taken from it. "
-                          f"Candidates: {desc}."), brief, "uncertain"
-        return None, ("Adult Film Database has no matching title for " + title
-                      + (f" ({year})" if year else "") + "."), brief, "none"
-    turl = pick.get("url") or TITLE_URL.format(id=pick["id"], slug=pick.get("slug") or "")
+
+def _finish_title(get, pick, brief):
+    turl = pick.get("url") or TITLE_URL.format(id=pick.get("id") or "", slug=pick.get("slug") or "")
     tpage, terr = _get_page(get, turl)
     if terr:
         return None, f"Could not reach Adult Film Database: {terr}", brief, "error"
@@ -250,7 +226,7 @@ def lookup(title, year=None, get=None):
         why = f"HTTP {code}" if code in (401, 403, 429, 503) else "a bot check"
         return None, (f"Adult Film Database blocked the title page ({why}). "
                       "The details were not loaded. Try again later, or enter them by hand."), brief, "blocked"
-    data = parse_title(tpage.get("body") or "", pick["id"])
+    data = parse_title(tpage.get("body") or "", pick.get("id"))
     if not data.get("title"):
         data["title"] = pick.get("title")
     if not data.get("year"):
@@ -261,3 +237,71 @@ def lookup(title, year=None, get=None):
         return None, "Could not read the Adult Film Database title page (the page layout may have changed).", brief, "error"
     data["url"] = turl
     return data, None, brief, "ok"
+
+
+def lookup(title, year=None, get=None, original_title=None, akas=None):
+    """Search AFDB for title/year, then original title and AKAs if needed.
+
+    status is 'ok', 'uncertain', 'blocked', 'none', or 'error'.
+    data is only set on a confident match. Never includes poster images.
+    """
+    queries = query_titles(title, original_title, akas)
+    if not queries:
+        return None, "No title to look up on Adult Film Database", [], "none"
+    get = get or fetch_url
+    all_cands, seen = [], set()
+    last_none_brief = []
+    for q in queries[:4]:
+        page, err = _get_page(get, SEARCH_URL, data={"searchType": "All", "find": q})
+        if err:
+            return None, f"Could not reach Adult Film Database: {err}", _brief(all_cands), "error"
+        if is_blocked(page):
+            code = page.get("status")
+            why = f"HTTP {code}" if code in (401, 403, 429, 503) else "a bot check"
+            return None, (f"Adult Film Database blocked the request ({why}). "
+                          "The details were not loaded. Try again later, or enter them by hand."), _brief(all_cands), "blocked"
+        cands = parse_search(page.get("body") or "")
+        for c in cands:
+            k = str(c.get("id") or "")
+            if k and k not in seen:
+                seen.add(k); all_cands.append(c)
+        pick, status = pick_match(cands, title, year, aka_titles=queries)
+        brief = _brief(cands)
+        if status == "ok":
+            return _finish_title(get, pick, brief)
+        if status == "uncertain":
+            desc = ", ".join(f"{c['title']} ({c['year'] or '?'})" for c in cands[:8]) or "no close title"
+            year_bit = f" for {year}" if year not in (None, "") else ""
+            return None, (f"Adult Film Database has more than one possible match{year_bit}, so nothing was taken from it. "
+                          f"Candidates: {desc}."), brief, "uncertain"
+        last_none_brief = brief
+    label = queries[0] + (f" ({year})" if year else "")
+    return None, f"Adult Film Database has no matching title for {label}.", last_none_brief or _brief(all_cands), "none"
+
+
+def allowed_title_url(url):
+    """True if url is an AFDB /video/ page we may fetch when the user picks a candidate."""
+    try:
+        u = urllib.parse.urlparse(url or "")
+    except Exception:
+        return False
+    host = (u.netloc or "").lower()
+    if host not in ("www.adultfilmdatabase.com", "adultfilmdatabase.com"):
+        return False
+    if u.scheme != "https":
+        return False
+    return bool(re.match(r"^/video/\d+/", u.path or "", re.I))
+
+
+def fetch_picked(url, get=None):
+    """Load one AFDB title page the user picked. Never posters. Does not re-run year matching."""
+    if not allowed_title_url(url):
+        return None, "That is not an Adult Film Database title page.", [], "error"
+    get = get or fetch_url
+    if url.lower().startswith("http://"):
+        url = "https://" + url[7:]
+    if url.lower().startswith("https://adultfilmdatabase.com"):
+        url = "https://www.adultfilmdatabase.com" + url[len("https://adultfilmdatabase.com"):]
+    mid = re.search(r"/video/(\d+)/", url, re.I)
+    pick = {"id": mid.group(1) if mid else None, "url": url, "title": None, "year": None, "studio": None, "slug": ""}
+    return _finish_title(get, pick, _brief([{"title": "picked", "year": None, "studio": None, "url": url, "id": pick["id"]}]))

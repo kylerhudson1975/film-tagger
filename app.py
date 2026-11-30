@@ -3741,7 +3741,7 @@ def apply_iafd_blanks(c, fid, data, keep=(), dry_run=False, already=None):
     """Fill only blank, unlocked fields from a confident IAFD match. Never posters.
     Cast is merged with names already on the film (no duplicates)."""
     already = dict(already or {})
-    allow = ("title", "year", "release_date", "runtime", "director", "cast_", "studio", "user_akas")
+    allow = ("title", "year", "release_date", "runtime", "director", "cast_", "studio", "user_akas", "imdb_id")
     incoming = {}
     if data.get("title"): incoming["title"] = db.strip_title_quotes(data["title"])
     if data.get("year"): incoming["year"] = int(data["year"])
@@ -3751,9 +3751,12 @@ def apply_iafd_blanks(c, fid, data, keep=(), dry_run=False, already=None):
     if data.get("cast_"): incoming["cast_"] = data["cast_"]
     if data.get("studio"): incoming["studio"] = db.canon_studio(data["studio"], c)
     if data.get("user_akas"): incoming["user_akas"] = data["user_akas"]
+    if data.get("imdb_id"):
+        iid = imdbmod.parse_imdb_id(data["imdb_id"])
+        if iid: incoming["imdb_id"] = iid
     ed, lock = _film_locks(c, fid, keep)
     # year/release_date already lock together in _film_locks
-    cols = "title, year, release_date, runtime, director, cast_, studio, user_akas, custom_poster, poster, edited_fields"
+    cols = "title, year, release_date, runtime, director, cast_, studio, user_akas, imdb_id, custom_poster, poster, edited_fields"
     row = c.execute(f"SELECT {cols} FROM films WHERE id=?", (fid,)).fetchone()
     def cur(k):
         if k in already: return already[k]
@@ -3805,11 +3808,65 @@ def _film_json(fid, extra):
     data.update(extra)
     return jsonify(data)
 
+def _catalog_names(c, fid, preferred_title=None, preferred_year=None):
+    """Title, year, original title and AKA list used to search IAFD/AFDB."""
+    row = c.execute(
+        "SELECT title, original_title, user_akas, alt_titles, year FROM films WHERE id=?", (fid,)
+    ).fetchone()
+    title = (preferred_title or (row["title"] if row else "") or "").strip()
+    year = preferred_year if preferred_year not in (None, "") else (row["year"] if row else None)
+    orig = ((row["original_title"] if row else None) or "").strip() or None
+    akas = []
+    if row and row["user_akas"]:
+        akas.append(row["user_akas"])
+    if row and row["alt_titles"]:
+        akas.append(row["alt_titles"])
+    return title, year, orig, akas
+
+
+def _run_catalog(c, fid, keep, upd, filled, kept, field_sources, extra, q_title, q_year, orig, akas):
+    """IAFD then AFDB, blanks only. Mutates extra/upd/filled/kept/field_sources. No rename."""
+    iafd_data = afdb_data = None
+    iafd_data, iafd_note, iafd_cands, iafd_status = iafdload.lookup(
+        q_title, q_year, original_title=orig, akas=akas)
+    extra["iafd_status"] = iafd_status
+    if iafd_cands and iafd_status in ("ok", "uncertain"): extra["iafd_candidates"] = iafd_cands
+    if iafd_note: extra["iafd_note"] = iafd_note
+    iafd_new = {}
+    if iafd_status == "ok" and iafd_data:
+        u2, f2, k2 = apply_iafd_blanks(c, fid, iafd_data, keep=keep, dry_run=True, already=upd)
+        iafd_new = f2
+        filled = dict(filled, **f2)
+        kept = list(dict.fromkeys(list(kept) + list(k2)))
+        upd = dict(upd, **u2)
+        _record_sources(field_sources, f2, "iafd")
+        extra.update(filled=list(filled), fields=filled, kept=kept, iafd_via="iafd")
+    afdb_data, afdb_note, afdb_cands, afdb_status = afdbload.lookup(
+        q_title, q_year, original_title=orig, akas=akas)
+    extra["afdb_status"] = afdb_status
+    if afdb_cands and afdb_status in ("ok", "uncertain"): extra["afdb_candidates"] = afdb_cands
+    if afdb_note: extra["afdb_note"] = afdb_note
+    afdb_new = {}
+    if afdb_status == "ok" and afdb_data:
+        u3, f3, k3 = apply_iafd_blanks(c, fid, afdb_data, keep=keep, dry_run=True, already=upd)
+        afdb_new = f3
+        filled = dict(filled, **f3)
+        kept = list(dict.fromkeys(list(kept) + list(k3)))
+        upd = dict(upd, **u3)
+        _record_sources(field_sources, f3, "afdb")
+        extra.update(filled=list(filled), fields=filled, kept=kept, afdb_via="afdb")
+        if not f3:
+            extra["afdb_note"] = (afdb_note + " " if afdb_note else "") + (
+                "Adult Film Database also matched this title; nothing new to fill.")
+    return upd, filled, kept, iafd_data, afdb_data, iafd_new, afdb_new
+
+
 @app.post("/api/films/<int:fid>/imdb")
 def imdb_apply(fid):
     """Load from an IMDb id: TMDB /find first, else IMDb's public title page.
-    Body: {imdb_id: tt… or URL, keep: [fields changed in the edit window], dry_run: bool}.
-    Never overwrites hand-edited fields. dry_run previews without writing or renaming."""
+    For Classic Porn with no IMDb id (and no TMDB match), searches IAFD then AFDB by title, year and AKAs.
+    Body: {imdb_id, keep, dry_run, pick: {source, url}}. Never overwrites hand-edited fields.
+    dry_run previews without writing or renaming. Catalog paths never rename."""
     c = C()
     if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone():
         return jsonify(error="No such film"), 404
@@ -3820,10 +3877,77 @@ def imdb_apply(fid):
     if not iid:
         row = c.execute("SELECT imdb_id FROM films WHERE id=?", (fid,)).fetchone()
         iid = imdbmod.parse_imdb_id((row["imdb_id"] if row else "") or "")
-    if not iid:
-        return jsonify(error="Enter an IMDb id (tt1234567) or paste an imdb.com/title/… link"), 400
     keep = [k for k in (d.get("keep") or []) if k in FILM_FIELDS or k == "cast_roles"]
     dry = bool(d.get("dry_run"))
+    pick = d.get("pick") if isinstance(d.get("pick"), dict) else None
+    if pick:
+        if not db.is_classic_porn(c, fid):
+            return jsonify(error="Picking an IAFD or Adult Film Database title is only for Classic Porn"), 400
+        url = (pick.get("url") or "").strip()
+        src = (pick.get("source") or "").strip().lower()
+        if src == "iafd" or iafdload.allowed_title_url(url):
+            data, note, cands, status = iafdload.fetch_picked(url)
+            src = "iafd"
+        elif src == "afdb" or afdbload.allowed_title_url(url):
+            data, note, cands, status = afdbload.fetch_picked(url)
+            src = "afdb"
+        else:
+            return jsonify(error="Pick a candidate from IAFD or Adult Film Database"), 400
+        extra = dict(source=src if status == "ok" else None, imdb_id=iid, tmdb_id=None, tmdb_kind=None,
+                     dry_run=dry, filled=[], fields={}, kept=[], field_sources={})
+        extra[f"{src}_status"] = status
+        if cands: extra[f"{src}_candidates"] = cands
+        if note: extra[f"{src}_note"] = note
+        if status != "ok" or not data:
+            return jsonify(error=note or "Could not load that title"), 502 if status == "blocked" else 400
+        upd, filled, kept = apply_iafd_blanks(c, fid, data, keep=keep, dry_run=True)
+        field_sources = {k: src for k in filled}
+        extra.update(source=src, filled=list(filled), fields=filled, kept=kept, field_sources=field_sources)
+        if dry:
+            return jsonify(extra)
+        apply_iafd_blanks(c, fid, data, keep=keep, dry_run=False)
+        if filled:
+            c.commit()
+        return _film_json(fid, extra)
+    if not iid:
+        if not db.is_classic_porn(c, fid):
+            return jsonify(error="Enter an IMDb id (tt1234567) or paste an imdb.com/title/… link"), 400
+        row = c.execute("SELECT tmdb_id FROM films WHERE id=?", (fid,)).fetchone()
+        if row and row["tmdb_id"]:
+            return jsonify(error="This film already has a TMDB match. Paste an IMDb id to load from TMDB or IMDb."), 400
+        q_title, q_year, orig, akas = _catalog_names(c, fid)
+        extra = dict(source=None, imdb_id=None, tmdb_id=None, tmdb_kind=None,
+                     filled=[], fields={}, kept=[], dry_run=dry, field_sources={})
+        upd, filled, kept = {}, {}, []
+        field_sources = {}
+        upd, filled, kept, iafd_data, afdb_data, iafd_new, afdb_new = _run_catalog(
+            c, fid, keep, upd, filled, kept, field_sources, extra, q_title, q_year, orig, akas)
+        extra["source"] = _join_sources(
+            "iafd" if (extra.get("iafd_status") == "ok" and iafd_new) else None,
+            "afdb" if (extra.get("afdb_status") == "ok" and afdb_new) else None,
+        )
+        if field_sources:
+            extra["field_sources"] = field_sources
+        if not extra.get("source"):
+            if extra.get("iafd_status") in ("ok", "uncertain"):
+                extra["source"] = "iafd"
+            elif extra.get("afdb_status") in ("ok", "uncertain"):
+                extra["source"] = "afdb"
+        iafd_st, afdb_st = extra.get("iafd_status"), extra.get("afdb_status")
+        if iafd_st not in ("ok", "uncertain") and afdb_st not in ("ok", "uncertain"):
+            if iafd_st == "blocked" or afdb_st == "blocked":
+                return jsonify(error=(extra.get("iafd_note") if iafd_st == "blocked" else None)
+                                     or extra.get("afdb_note") or "Lookup was blocked"), 502
+            return jsonify(error=extra.get("iafd_note") or extra.get("afdb_note") or "No details found"), 502
+        if dry:
+            return jsonify(extra)
+        if iafd_data and extra.get("iafd_status") == "ok":
+            apply_iafd_blanks(c, fid, iafd_data, keep=keep, dry_run=False)
+        if afdb_data and extra.get("afdb_status") == "ok":
+            apply_iafd_blanks(c, fid, afdb_data, keep=keep, dry_run=False)
+        if (iafd_data and extra.get("iafd_status") == "ok") or (afdb_data and extra.get("afdb_status") == "ok"):
+            c.commit()
+        return _film_json(fid, extra)
     key = db.get_setting(c, "tmdb_key", "")
     tmdb_note, tid, kind = None, None, None
     if key:
@@ -3864,9 +3988,10 @@ def imdb_apply(fid):
         if mkv: extra["mkv"] = mkv
         return _film_json(fid, extra)
     data, err = imdbload.fetch_imdb_title(iid)
-    row = c.execute("SELECT title, year FROM films WHERE id=?", (fid,)).fetchone()
-    q_title = ((data or {}).get("title") or (row["title"] if row else "") or "").strip()
-    q_year = (data or {}).get("year") or (row["year"] if row else None)
+    q_title, q_year, orig, akas = _catalog_names(
+        c, fid,
+        preferred_title=((data or {}).get("title") or None),
+        preferred_year=((data or {}).get("year") or None))
     upd, filled, kept = {}, {}, []
     if data:
         upd, filled, kept = apply_imdb_page(c, fid, data, keep=keep, dry_run=True)
@@ -3877,9 +4002,10 @@ def imdb_apply(fid):
     field_sources = {k: "imdb" for k in filled}
     iafd_data = afdb_data = None
     if db.is_classic_porn(c, fid):
-        iafd_data, iafd_note, iafd_cands, iafd_status = iafdload.lookup(q_title, q_year)
+        iafd_data, iafd_note, iafd_cands, iafd_status = iafdload.lookup(
+            q_title, q_year, original_title=orig, akas=akas)
         extra["iafd_status"] = iafd_status
-        if iafd_cands: extra["iafd_candidates"] = iafd_cands
+        if iafd_cands and iafd_status in ("ok", "uncertain"): extra["iafd_candidates"] = iafd_cands
         if iafd_note: extra["iafd_note"] = iafd_note
         iafd_new = {}
         if iafd_status == "ok" and iafd_data:
@@ -3890,9 +4016,10 @@ def imdb_apply(fid):
             upd = dict(upd, **u2)
             _record_sources(field_sources, f2, "iafd")
             extra.update(filled=list(filled), fields=filled, kept=kept, iafd_via="iafd")
-        afdb_data, afdb_note, afdb_cands, afdb_status = afdbload.lookup(q_title, q_year)
+        afdb_data, afdb_note, afdb_cands, afdb_status = afdbload.lookup(
+            q_title, q_year, original_title=orig, akas=akas)
         extra["afdb_status"] = afdb_status
-        if afdb_cands: extra["afdb_candidates"] = afdb_cands
+        if afdb_cands and afdb_status in ("ok", "uncertain"): extra["afdb_candidates"] = afdb_cands
         if afdb_note: extra["afdb_note"] = afdb_note
         afdb_new = {}
         if afdb_status == "ok" and afdb_data:

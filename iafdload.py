@@ -28,6 +28,8 @@ _BIO = re.compile(
 _TITLE_ID = re.compile(r"title\.rme/id=([0-9a-fA-F-]+)", re.I)
 _H1_YEAR = re.compile(
     r"^(?P<title>.+?)\s*\(\s*(?P<year>\d{4})\s*\)\s*$")
+_IMDB_URL = re.compile(r"imdb\.com/title/(tt\d{5,})", re.I)
+_IMDB_TT = re.compile(r"\b(tt\d{5,})\b", re.I)
 _PERSON = re.compile(
     r'<a[^>]+href=["\']([^"\']*person\.rme[^"\']*)["\'][^>]*>(.*?)</a>',
     re.I | re.S)
@@ -102,6 +104,38 @@ def title_key(s):
     return " ".join(s.split())
 
 
+def _title_parts(s):
+    """Split a title/AKA blob on slashes, semicolons and newlines; also drop a trailing '(...)' ."""
+    if s is None:
+        return []
+    if isinstance(s, (list, tuple)):
+        raw = []
+        for x in s:
+            raw.extend(_title_parts(x))
+        return raw
+    parts = []
+    for chunk in re.split(r"[\n;/]+", str(s)):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts.append(chunk)
+        bare = re.sub(r"\s*\([^)]*\)\s*$", "", chunk).strip()
+        if bare and bare != chunk:
+            parts.append(bare)
+    return parts
+
+
+def query_titles(title, original_title=None, akas=None):
+    """Unique search strings: stored title, original title, then user/AKA titles."""
+    out, seen = [], set()
+    for part in _title_parts(title) + _title_parts(original_title) + _title_parts(akas):
+        k = title_key(part)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(part)
+    return out
+
+
 def parse_search(html):
     """Movie-title rows from an IAFD search results page (table#titleresult)."""
     out = []
@@ -123,7 +157,7 @@ def parse_search(html):
 def parse_title(html, iafd_id=None):
     """Director, runtime, studio/distributor, release date, billed cast, AKAs. Never posters."""
     data = dict(title=None, year=None, release_date=None, runtime=None, director=None,
-                cast_=None, studio=None, user_akas=None, iafd_id=iafd_id)
+                cast_=None, studio=None, user_akas=None, imdb_id=None, iafd_id=iafd_id)
     if not html: return data
     h1 = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.I | re.S)
     if h1:
@@ -165,6 +199,11 @@ def parse_title(html, iafd_id=None):
         if y and not data["year"]: data["year"] = y
     akas = bio("AKA", "Also Known As", "Alternate Title", "Alternate Titles")
     if akas: data["user_akas"] = akas
+    imdb_bio = bio("IMDb", "IMDB", "IMDb Code", "IMDb ID", "IMDb Number", "IMDb Title")
+    imdb_src = imdb_bio or ""
+    m = _IMDB_URL.search(html or "") or _IMDB_URL.search(imdb_src) or _IMDB_TT.search(imdb_src)
+    if m:
+        data["imdb_id"] = m.group(1).lower()
     # Performers section only (avoid nav / ads)
     perf = re.search(r"(?is)<h[1-6][^>]*>\s*Performers\s*</h[1-6]>(.*?)(?:Usage Notice|<footer|id=\"footer|$)", html)
     section = perf.group(1) if perf else ""
@@ -199,17 +238,25 @@ def _parse_date(s):
     return None, None
 
 
-def pick_match(candidates, title, year):
-    """Return (candidate, 'ok') or (None, 'uncertain'|'none'). Exact year when a year is known."""
+def pick_match(candidates, title, year, aka_titles=None):
+    """Return (candidate, 'ok') or (None, 'uncertain'|'none'). Exact year when a year is known.
+    aka_titles are other acceptable names (original title, user AKAs). Candidate AKAs are split
+    on slashes and trailing '(...)' so 'Une femme honnête (French original, …)' can match."""
     if not candidates:
         return None, "none"
-    want = title_key(title)
-    if not want:
+    wants = {title_key(x) for x in query_titles(title, akas=aka_titles)}
+    wants.discard("")
+    if not wants:
         return None, "uncertain"
-    hits = [c for c in candidates if title_key(c.get("title") or "") == want]
-    # also allow an AKA key match
-    if not hits:
-        hits = [c for c in candidates if title_key(c.get("aka") or "") == want]
+
+    def cand_keys(c):
+        keys = {title_key(c.get("title") or "")}
+        for part in _title_parts(c.get("aka")):
+            keys.add(title_key(part))
+        keys.discard("")
+        return keys
+
+    hits = [c for c in candidates if cand_keys(c) & wants]
     if year not in (None, ""):
         try: year = int(year)
         except (TypeError, ValueError):
@@ -218,12 +265,14 @@ def pick_match(candidates, title, year):
         year_hits = [c for c in hits if c.get("year") == year]
         if len(year_hits) == 1:
             return year_hits[0], "ok"
-        return None, "uncertain"
+        if hits:
+            return None, "uncertain"
+        return None, "none"
     if len(hits) == 1:
         return hits[0], "ok"
     if len(hits) > 1:
         return None, "uncertain"
-    return None, "none" if not candidates else "uncertain"
+    return None, "none"
 
 
 def _get_page(get, url):
@@ -238,37 +287,12 @@ def _get_page(get, url):
         return None, e
 
 
-def lookup(title, year=None, get=None):
-    """Search IAFD for title/year. Returns (data, note, candidates, status).
+def _brief(cands):
+    return [{"title": c["title"], "year": c.get("year"), "distributor": c.get("distributor"),
+             "aka": c.get("aka"), "url": c.get("url"), "id": c.get("id")} for c in cands]
 
-    status is 'ok', 'uncertain', 'blocked', 'none', or 'error'.
-    data is only set on a confident match. Never includes poster images.
-    """
-    title = (title or "").strip()
-    if not title:
-        return None, "No title to look up on IAFD", [], "none"
-    get = get or fetch_url
-    url = SEARCH_URL.format(q=urllib.parse.quote(title))
-    page, err = _get_page(get, url)
-    if err:
-        return None, f"Could not reach IAFD: {err}", [], "error"
-    if is_blocked(page):
-        code = page.get("status")
-        why = f"HTTP {code}" if code in (401, 403, 429, 503) else "a bot check"
-        return None, (f"IAFD blocked the request ({why}). "
-                      "The details were not loaded. Try again later, or enter them by hand."), [], "blocked"
-    cands = parse_search(page.get("body") or "")
-    # If the first query used a bare title and found nothing, stop; typography retries stay lean.
-    pick, status = pick_match(cands, title, year)
-    brief = [{"title": c["title"], "year": c.get("year"), "distributor": c.get("distributor"),
-              "aka": c.get("aka"), "url": c.get("url")} for c in cands]
-    if status != "ok":
-        if status == "uncertain":
-            desc = ", ".join(f"{c['title']} ({c['year'] or '?'})" for c in cands[:8]) or "no close title"
-            year_bit = f" for {year}" if year not in (None, "") else ""
-            return None, (f"IAFD has more than one possible match{year_bit}, so nothing was taken from it. "
-                          f"Candidates: {desc}."), brief, "uncertain"
-        return None, f"IAFD has no matching title for {title}" + (f" ({year})" if year else "") + ".", brief, "none"
+
+def _finish_title(get, pick, brief):
     tid = pick["id"]
     turl = pick.get("url") or TITLE_URL.format(id=tid)
     tpage, terr = _get_page(get, turl)
@@ -286,7 +310,87 @@ def lookup(title, year=None, get=None):
         data["year"] = pick.get("year")
     if not data.get("studio") and pick.get("distributor"):
         data["studio"] = pick["distributor"]
+    if not data.get("user_akas") and pick.get("aka"):
+        data["user_akas"] = pick["aka"]
     if not data.get("title") and not data.get("cast_") and not data.get("studio"):
         return None, "Could not read the IAFD title page (the page layout may have changed).", brief, "error"
     data["url"] = turl
     return data, None, brief, "ok"
+
+
+def lookup(title, year=None, get=None, original_title=None, akas=None):
+    """Search IAFD for title/year, then original title and AKAs if needed.
+
+    status is 'ok', 'uncertain', 'blocked', 'none', or 'error'.
+    data is only set on a confident match. Never includes poster images.
+    """
+    queries = query_titles(title, original_title, akas)
+    if not queries:
+        return None, "No title to look up on IAFD", [], "none"
+    get = get or fetch_url
+    all_cands, seen = [], set()
+    last_none_brief = []
+    for q in queries[:4]:
+        url = SEARCH_URL.format(q=urllib.parse.quote(q))
+        page, err = _get_page(get, url)
+        if err:
+            return None, f"Could not reach IAFD: {err}", _brief(all_cands), "error"
+        if is_blocked(page):
+            code = page.get("status")
+            why = f"HTTP {code}" if code in (401, 403, 429, 503) else "a bot check"
+            return None, (f"IAFD blocked the request ({why}). "
+                          "The details were not loaded. Try again later, or enter them by hand."), _brief(all_cands), "blocked"
+        cands = parse_search(page.get("body") or "")
+        for c in cands:
+            k = (c.get("id") or "").lower()
+            if k and k not in seen:
+                seen.add(k); all_cands.append(c)
+        pick, status = pick_match(cands, title, year, aka_titles=queries)
+        brief = _brief(cands)
+        if status == "ok":
+            return _finish_title(get, pick, brief)
+        if status == "uncertain":
+            desc = ", ".join(f"{c['title']} ({c['year'] or '?'})" for c in cands[:8]) or "no close title"
+            year_bit = f" for {year}" if year not in (None, "") else ""
+            return None, (f"IAFD has more than one possible match{year_bit}, so nothing was taken from it. "
+                          f"Candidates: {desc}."), brief, "uncertain"
+        last_none_brief = brief
+    label = queries[0] + (f" ({year})" if year else "")
+    return None, f"IAFD has no matching title for {label}.", last_none_brief or _brief(all_cands), "none"
+
+
+def allowed_title_url(url):
+    """True if url is an IAFD title.rme page we may fetch when the user picks a candidate."""
+    try:
+        u = urllib.parse.urlparse(url or "")
+    except Exception:
+        return False
+    host = (u.netloc or "").lower()
+    if host not in ("www.iafd.com", "iafd.com"):
+        return False
+    if u.scheme != "https":
+        return False
+    path = (u.path or "").lower()
+    if "/title.rme" not in path:
+        return False
+    qs = urllib.parse.parse_qs(u.query or "")
+    # path form /title.rme/id=uuid or query id=
+    if "id=" in (u.path or "").lower() or qs.get("id"):
+        return True
+    return "id=" in (url or "").lower()
+
+
+def fetch_picked(url, get=None):
+    """Load one IAFD title page the user picked. Never posters. Does not re-run year matching."""
+    if not allowed_title_url(url):
+        return None, "That is not an IAFD title page.", [], "error"
+    get = get or fetch_url
+    # Normalize to https://www.iafd.com/...
+    if url.lower().startswith("http://"):
+        url = "https://" + url[7:]
+    if url.lower().startswith("https://iafd.com"):
+        url = "https://www.iafd.com" + url[16:]
+    mid = re.search(r"id=([0-9a-fA-F-]+)", url)
+    tid = mid.group(1) if mid else None
+    pick = {"id": tid, "url": url, "title": None, "year": None, "distributor": None, "aka": None}
+    return _finish_title(get, pick, _brief([{"title": "picked", "year": None, "distributor": None, "aka": None, "url": url, "id": tid}]))
