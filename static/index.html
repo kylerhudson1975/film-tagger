@@ -1078,16 +1078,21 @@ async function fgDownload(url,over,manual){const g=S.fg;if(!g||!url)return;const
  if(d.learned&&$('fgMsg')){$('fgMsg').insertAdjacentHTML('beforeend',`<br><span class=muted>Learned: ${esc(d.learned.notes||'')}</span>`)}
  if(r.status==409&&d.confirm){if(confirm(d.error+'. Download into it anyway? Existing photos are kept; new ones are added.'))fgDownload(url,true);return}
  if(!r.ok){toast(d.error||r.statusText);return}toast('Downloading gallery…');fgPoll()}
-async function fgPoll(){const g=S.fg;if(!g||!$('fgJob'))return;let j;try{j=await api('/api/findgallery/status',{signal:fgAc(g).signal})}catch(e){return}
+async function fgPoll(){const g=S.fg;if(!g||!$('fgJob'))return;const ac=fgAc(g);let j;
+ try{j=await api('/api/findgallery/status',{signal:ac.signal})}
+ catch(e){if(g.acs)g.acs.delete(ac);if(S.fg===g&&$('fgJob'))(g.timers=g.timers||[]).push(setTimeout(fgPoll,1500));return}
+ if(g.acs)g.acs.delete(ac);
  const b=$('fgJob');if(S.fg!==g||!b)return;
- if(j.running){/* the text updates in its own span; the Cancel button is made once, so a click is never lost to a redraw */
+ const totals=`${j.files||0} file${j.files==1?'':'s'} kept${j.removed?`, ${j.removed} placeholder/tiny removed`:''}${j.failed?`, ${j.failed} failed`:''}${j.partial_removed?`, ${j.partial_removed} half-written removed`:''}`;
+ if(j.running){g.seenDl=1;/* the text updates in its own span; the Cancel button is made once, so a click is never lost to a redraw */
   if(!$('fgJobTxt')){b.innerHTML='<span id=fgJobTxt></span> <button id=fgJobCancel onclick="fgCancel()">Cancel</button>'}
-  $('fgJobTxt').innerHTML=`Downloading: <b>${j.files||0}</b> files → ${esc(j.dest||'')}${j.last_msg?` <span class=muted title="${esc(j.last_msg)}">· ${esc(j.last_msg.slice(0,120))}</span>`:''}${j.cancel?' · <b>Cancelling…</b>':''}`;
+  $('fgJobTxt').innerHTML=`Downloading: <b>${j.files||0}</b>${j.expected?` of ${j.expected}`:''} files → ${esc(j.dest||'')}${j.last_msg?` <span class=muted title="${esc(j.last_msg)}">· ${esc(j.last_msg.slice(0,120))}</span>`:''}${j.cancel?' · <b>Cancelling…</b>':''}`;
   (g.timers=g.timers||[]).push(setTimeout(fgPoll,1500))}
- else if(j.finished_at&&S.fg&&j.film_id==S.fg.id&&j.cancelled){b.innerHTML=`<b>Cancelled</b> · ${j.files||0} fully downloaded file${j.files==1?'':'s'} kept${j.partial_removed?`, ${j.partial_removed} half-written removed`:''}${j.removed?`, ${j.removed} placeholder/tiny removed`:''}`;
+ else if(j.finished_at&&S.fg&&j.film_id==S.fg.id&&j.cancelled){b.innerHTML=`<b>Cancelled</b> · ${totals}`;
   if(!S.fg.done&&j.files){S.fg.done=1;try{const f=await api('/api/films/'+S.fg.id);if($('posterBox'))$('posterBox').innerHTML=posterBoxHtml(f);const x=(S.films||[]).find(z=>z.id==f.id);if(x){x.gallery_count=f.gallery_count;render()}}catch(e){}}}
- else if(j.finished_at&&S.fg&&j.film_id==S.fg.id){b.innerHTML=`Last download: ${j.files||0} files kept${j.removed?`, ${j.removed} placeholder/tiny removed`:''}${j.error?` · <span style="color:var(--bad)">${esc(j.error)}</span>`:''}`;
+ else if(j.finished_at&&S.fg&&j.film_id==S.fg.id){b.innerHTML=`Last download: ${totals}${j.error?` · <span style="color:var(--bad)">${esc(j.error)}</span>`:''}`;
   if(!S.fg.done&&j.files){S.fg.done=1;try{const f=await api('/api/films/'+S.fg.id);if($('posterBox'))$('posterBox').innerHTML=posterBoxHtml(f);const x=(S.films||[]).find(z=>z.id==f.id);if(x){x.gallery_count=f.gallery_count;render()}}catch(e){}}}
+ else if(g.seenDl){g.lost=(g.lost||0)+1;if(g.lost>=3){b.innerHTML='Download status was lost (the app may have restarted). Check the gallery folder — the files may still be arriving.';}else (g.timers=g.timers||[]).push(setTimeout(fgPoll,1500))}
  else b.innerHTML=''}
 /* Make stills: a small popup first (how many: 10 / 20 / 40; Add to existing or Replace when the stills folder has images;
    Replace moves the old ones into a hidden backup subfolder, never deletes), then progress toasts and a done toast with Open folder. */

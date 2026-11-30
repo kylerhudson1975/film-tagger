@@ -654,6 +654,19 @@ def _size(p):
 
 DUP_N = 3  # this many byte-identical files in one set = a host placeholder, not photos
 
+def cheap_placeholders(d):
+    """How many obvious placeholders are in d, by name and size only (no full-file reads).
+    Used in the live download loop so a busy drive or same-sized photos can't stall the file count."""
+    n = 0
+    try: names = os.listdir(d)
+    except OSError: return 0
+    for x in names:
+        sz = _size(os.path.join(d, x))
+        if sz is None: continue
+        if sz < MIN_FILE_BYTES or sz in PLACEHOLDER_SIZES or x.endswith((".part", ".tmp")):
+            n += 1
+    return n
+
 def placeholders(d):
     """Files in d that are placeholders, by name/size/content only (never opened as images):
     under 10 KB, a known 'removed' size, .part/.tmp leftovers, or DUP_N+ byte-identical copies."""
@@ -830,7 +843,7 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
                 last_check = time.time()
                 try:  # watching the folder must never end the download: a file can vanish/rename between list and stat
                     DL["files"] = count_files(dest); DL["last_msg"] = log_tail(log_path)
-                    ph = len(placeholders(dest)) if DL["files"] >= DEAD_SET_N else 0
+                    ph = cheap_placeholders(dest) if DL["files"] >= DEAD_SET_N else 0
                 except OSError as e:
                     log_w = globals()["log"]; log_w.warning("Find Gallery: folder check skipped: %s", type(e).__name__)
                     continue
