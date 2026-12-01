@@ -1,5 +1,5 @@
 """Headless check (needs playwright + Chrome; not part of the plain test run) of Upgrade file on the film page: button,
-compare step (resolution / size / duration, move offer), upgrade, subtitle rename prompt, success note, no script
+compare step (resolution / size / duration, destination path), upgrade, subtitle rename prompt, success note, no script
 errors. Runs its own server on a temp library with tiny dummy MP4 headers; the old file is permanently deleted.
   python tests/ui/upgrade_file.py"""
 import os, sys, struct, tempfile, threading
@@ -33,16 +33,16 @@ with sync_playwright() as pw:
     pg.click("#ufNext"); pg.wait_for_timeout(300); assert "Choose the new video file" in pg.inner_text("#ufMsg")
     pg.fill("#ufPath", new); pg.click("#ufNext"); pg.wait_for_timeout(1500)
     t = pg.inner_text("#ufOv"); print(t)
-    assert "720p" in t and "1080p" in t and "1:30:00" in t and "Move it into the old file's folder" in t and "permanently deleted" in t
-    assert pg.is_checked("#ufMove") and os.path.exists(old)
+    assert "720p" in t and "1080p" in t and "1:30:00" in t and "Film (1999).mp4" in t and "permanently deleted" in t
+    assert "place the new file at" in t and os.path.exists(old)
     if os.environ.get("SHOT"): pg.screenshot(path=os.environ["SHOT"])
     pg.click("#ufGo"); pg.wait_for_timeout(1500)
     t = pg.inner_text("#ufOv"); print(t); assert "Upgraded 720p → 1080p" in t and "Rename them" in t
     pg.click("#ufSubs"); pg.wait_for_timeout(1200)
     toast = pg.inner_text("#toast"); print("toast:", toast); assert "Upgraded 720p → 1080p" in toast and "renamed 1 subtitle" in toast
-    target = os.path.join(root, "Film (1999)", "Film (1999) 1080p.mp4")
+    target = os.path.join(root, "Film (1999)", "Film (1999).mp4")
     assert pg.input_value("#e_paths") == target and pg.input_value("#e_resolution") == "1080p"
-    assert not os.path.exists(old) and os.path.exists(target) and os.path.exists(os.path.join(root, "Film (1999)", "Film (1999) 1080p.en.srt"))
+    assert not os.path.exists(old) and os.path.exists(target) and os.path.exists(os.path.join(root, "Film (1999)", "Film (1999).en.srt"))
     # unsaved edits: Upgrade file asks to save first
     pg.fill("#e_title", "Changed"); msgs = []
     pg.once("dialog", lambda dl: (msgs.append(dl.message), dl.accept())); pg.click("text=⬆ Upgrade file"); pg.wait_for_timeout(300)

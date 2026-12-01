@@ -1325,9 +1325,10 @@ import upgrade as upgrademod
 
 @app.post("/api/films/<int:fid>/upgrade-file")
 def upgrade_file(fid):
-    """{file_id (or old_path), path, move, dry_run}. dry_run (or check) only compares the old and new file and says what would happen.
-    Otherwise: (move the new file into the old one's folder,) repoint the file record, refresh resolution / size /
-    fingerprint / runtime, then permanently delete the old video file. Sidecar subtitles and NFO files are listed, not renamed."""
+    """{file_id (or old_path), path, dry_run}. dry_run (or check) only compares the old and new file and says what would happen.
+    Otherwise the new file is always moved into the old file's folder under the film's name, the file record is repointed,
+    resolution / size / fingerprint / runtime are refreshed, and the old video is permanently deleted. Sidecar subtitles
+    and NFO files are listed, not renamed. A failed move leaves the old file alone and returns an error."""
     d = (request.json or {}) if request.is_json else {}
     c = C()
     if d.get("file_id") in (None, "") and d.get("old_path"):  # the page names the file to replace by its path
@@ -1338,12 +1339,17 @@ def upgrade_file(fid):
         p, err = upgrademod.plan(c, fid, d.get("file_id"), d.get("path"))
         if err: return jsonify(error=err[0]), err[1]
         return jsonify(dict(p, dry_run=True))
-    try: r, err = upgrademod.apply(c, fid, d.get("file_id"), d.get("path"), move=bool(d.get("move")))
-    except OSError as e: return jsonify(error=f"Upgrade failed: {e}"), 500
+    try: r, err = upgrademod.apply(c, fid, d.get("file_id"), d.get("path"))
+    except OSError as e: return jsonify(error=f"Could not move the new file: {e}"), 500
     if err: return jsonify(error=err[0]), err[1]
     try: detect_subs_one(c, fid)  # hand-edited subtitles stay as they are
     except Exception: pass
     return jsonify(r)
+
+@app.get("/api/films/<int:fid>/upgrade-file/progress")
+def upgrade_file_progress(fid):
+    """Live copy/move progress for an in-flight Upgrade file (bytes copied, total, state)."""
+    return jsonify(upgrademod.get_progress(fid))
 
 @app.post("/api/films/<int:fid>/upgrade-file/subtitles")
 def upgrade_file_subtitles(fid):
