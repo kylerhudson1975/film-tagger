@@ -7,7 +7,38 @@ Point it at the folders where your video files live. It builds a searchable cata
 
 > **New to this? See [INSTALL.txt](INSTALL.txt)** for step-by-step Windows setup: download `FilmTaggerSetup.exe`, double-click, done. No Python install or admin rights needed.
 
-**Contents:** [What's new in v1.4.3](#whats-new-in-v143) · [What's new in v1.4.2](#whats-new-in-v142) · [What's new in v1.4.1](#whats-new-in-v141) · [What's new in v1.4.0](#whats-new-in-v140) · [What's new in v1.3.5](#whats-new-in-v135) · [What's new in v1.3.4](#whats-new-in-v134) · [What's new in v1.3.3](#whats-new-in-v133) · [What's new in v1.3.2](#whats-new-in-v132) · [What's new in v1.3.1](#whats-new-in-v131) · [What's new in v1.3.0](#whats-new-in-v130) · [What's new in v1.2.16](#whats-new-in-v1216) · [What's new in v1.2.3](#whats-new-in-v123) · [What's new in v1.2.2](#whats-new-in-v122) · [What's new in v1.2.1](#whats-new-in-v121) · [What's new in v1.2.0](#whats-new-in-v120) · [What's new in v1.1.2](#whats-new-in-v112) · [What's new in v1.1.1](#whats-new-in-v111) · [Porn Scenes features](#porn-scenes-features) · [At a glance](#at-a-glance) · [Quick start](#quick-start) · [Feature guide](#feature-guide) · [Screenshots](#screenshots) · [Install](#install) · [Privacy](#privacy) · [Release history](#release-history) · [License](#license)
+**Contents:** [What's new in v1.5.0](#whats-new-in-v150) · [What's new in v1.4.3](#whats-new-in-v143) · [What's new in v1.4.2](#whats-new-in-v142) · [What's new in v1.4.1](#whats-new-in-v141) · [What's new in v1.4.0](#whats-new-in-v140) · [What's new in v1.3.5](#whats-new-in-v135) · [What's new in v1.3.4](#whats-new-in-v134) · [What's new in v1.3.3](#whats-new-in-v133) · [What's new in v1.3.2](#whats-new-in-v132) · [What's new in v1.3.1](#whats-new-in-v131) · [What's new in v1.3.0](#whats-new-in-v130) · [What's new in v1.2.16](#whats-new-in-v1216) · [What's new in v1.2.3](#whats-new-in-v123) · [What's new in v1.2.2](#whats-new-in-v122) · [What's new in v1.2.1](#whats-new-in-v121) · [What's new in v1.2.0](#whats-new-in-v120) · [What's new in v1.1.2](#whats-new-in-v112) · [What's new in v1.1.1](#whats-new-in-v111) · [Porn Scenes features](#porn-scenes-features) · [At a glance](#at-a-glance) · [Quick start](#quick-start) · [Feature guide](#feature-guide) · [Screenshots](#screenshots) · [Install](#install) · [Privacy](#privacy) · [Release history](#release-history) · [License](#license)
+
+## What's new in v1.5.0
+Rename a film's file and folder in one click, Load Classic Porn details from IMDb, IAFD or the Adult Film Database, a fuller cast list, and a more reliable Find Gallery.
+
+### Files and library
+- **Rename file & folder** (Edit window) renames the video and its folder to the standard Title (Year) form, for any film, not only scenes.
+- **Relocate file** repoints an item at a video you've already moved or renamed outside the app. It updates the path, size, fingerprint and gallery link only — it doesn't change tags, ratings or other metadata, and it doesn't start a new lookup. If an empty scan-duplicate appears, it offers to merge it after you confirm.
+- **Remove from library** now asks whether to **Remove & keep out** (same as before: it stays in Removed items) or **Start over (re-add fresh)**, which drops the item without blocking the file and rescans its library folder so it comes back as a new item with the usual TMDB lookup.
+- **Upgrade file** now always moves the new video into the film's folder under its standard name, and permanently deletes the old file after a successful upgrade.
+
+### Classic Porn Load
+- An **IMDb Load** button next to the IMDb id field fills title, year, director, cast and other details from IMDb. It still works when IMDb shows its bot check, and Classic Porn Load no longer needs an IMDb id first.
+- After IMDb, Load can try **IAFD** and then the **Adult Film Database**.
+- The id row in the Edit window no longer gets squished, and Load still works when the IMDb field is blank.
+
+### Cast
+- TMDB credits now keep the **full cast**, not just the top names. Use **Show all** to see everyone.
+- If a film already had an expanded cast with missing character names, those names are filled in.
+
+### Posters and galleries
+- **Find Posters** now requests every TMDB poster language, so Italian and other posters that were hidden before can appear. If the request fails, you see the real network error (timeout, DNS, and so on) — not a TMDB URL or API key.
+- **Find Gallery** keeps the file count updating during a long download, and if one host has deleted the file it tries another upload in the same thread instead of stopping with a false "host deleted" error.
+
+### People and views
+- Opening **People** after Dashboard starts a fresh name search, so a previous search no longer hangs or sticks.
+- **Dashboard** and **Home** reset every view, so you don't come back to a leftover filter or panel.
+- A TMDB refresh on a person page no longer overwrites a ThePornDB or manual profile that a background lookup set in the meantime.
+- Insights can load again: Film Tagger now honours ThePornDB's 25-item page limit.
+
+### Other
+- **Tag now with my AI** has been removed from the selection bar, right-click menu and Edit window. Use **Smart tagging (AI)**, which queues films the same way.
 
 ## What's new in v1.4.3
 AI upscaling in the image editor, scroll-wheel zoom, a one-click fix for videos filed as scenes by mistake, and an orange flag you can trust.

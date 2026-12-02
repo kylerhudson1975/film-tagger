@@ -14,7 +14,7 @@ import imdbload
 import iafdload
 import afdbload
 
-APP_VERSION = "1.4.3"  # keep in sync with installer/FilmTagger.nsi APPVER
+APP_VERSION = "1.5.0"  # keep in sync with installer/FilmTagger.nsi APPVER
 REPO = "kylerhudson1975/film-tagger"
 
 app = Flask(__name__, static_folder="static")
