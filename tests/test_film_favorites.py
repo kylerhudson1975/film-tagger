@@ -65,4 +65,26 @@ class UiWiring(unittest.TestCase):
     def test_buttons_present(self):
         for s in ('id="favBtn"', "function toggleFavFilter", "function toggleFilmFav", "function hrtBtn", "id=filmFavBtn", "function favCard", "${hrtBtn(f)}"): self.assertIn(s, self.h)
 
+
+class BulkFavorites(unittest.TestCase):
+    def setUp(self):
+        self.c = db.connect(); self.cl = A.app.test_client(); self.c.execute("DELETE FROM films"); self.c.commit()
+    def mk(self, t): return self.c.execute("INSERT INTO films(title,updated_at,added_at) VALUES(?,1000.0,?)", (t, time.time())).lastrowid
+    def fav(self, i): return bool(self.c.execute("SELECT COALESCE(favorite,0) FROM films WHERE id=?", (i,)).fetchone()[0])
+    def upd(self, i): return self.c.execute("SELECT updated_at FROM films WHERE id=?", (i,)).fetchone()[0]
+    def test_bulk_set_and_unset_without_last_edited(self):
+        a, b, c_ = self.mk("A"), self.mk("B"), self.mk("C"); self.c.commit()
+        j = self.cl.post("/api/films/favorites", json={"ids": [a, b], "favorite": True}).get_json(); self.assertEqual(j["updated"], 2)
+        self.assertTrue(self.fav(a) and self.fav(b)); self.assertFalse(self.fav(c_))
+        self.cl.post("/api/films/favorites", json={"ids": [a, b], "favorite": False})
+        self.assertFalse(self.fav(a) or self.fav(b))
+        self.assertEqual(self.upd(a), 1000.0)
+
+class CtxMenuWiring(unittest.TestCase):
+    def test_menu_and_edit_heart(self):
+        h = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
+        i = h.index(">Mark watched</div>"); j = h.index("Copy file path", i)
+        self.assertIn("ctxFav([${ids}])", h[i:j])            # right after Mark watched
+        for s in ("function ctxFavHtml", "Add to Favorites", "Remove from Favorites", "#filmFavBtn{font-size:21px"): self.assertIn(s, h)
+
 if __name__ == "__main__": unittest.main()

@@ -506,6 +506,23 @@ def film_favorite(fid):
         DASH.clear()  # dashboard Favorites counts
     return jsonify(ok=True, id=fid, favorite=fav)
 
+@app.post("/api/films/favorites")
+def films_favorites():
+    """{ids:[...], favorite: true|false}: set the heart on several films at once (right-click menu). Same rules as the
+    single toggle: only the favorite columns change, never updated_at ('Last edited')."""
+    d = request.get_json(silent=True) or {}
+    try: ids = [int(i) for i in d.get("ids", [])]
+    except (TypeError, ValueError): return jsonify(error="bad ids"), 400
+    v = d.get("favorite"); fav = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+    c = C(); n = 0
+    for fid in ids:
+        cur = c.execute("SELECT COALESCE(favorite,0) FROM films WHERE id=?", (fid,)).fetchone()
+        if cur is None or bool(cur[0]) == fav: continue
+        c.execute("UPDATE films SET favorite=?, favorite_at=? WHERE id=?", (1 if fav else 0, time.time() if fav else None, fid)); n += 1
+    c.commit()
+    if n: DASH.clear()
+    return jsonify(ok=True, updated=n, favorite=fav)
+
 @app.post("/api/films/<int:fid>/artwork/export")
 def art_export_film(fid):
     """Explicit Export: copy the current custom poster into the video folder(s) (never overwrites other files)."""
