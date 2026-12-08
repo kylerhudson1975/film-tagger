@@ -1113,7 +1113,7 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
         if DL["files"] == 0:
             try: os.rmdir(dest)
             except OSError: pass
-        DL["running"] = False; DL["finished_at"] = time.time()
-        if on_done:
-            try: on_done()
+        if on_done:  # record the gallery (films.gallery_path/count) BEFORE the job reports finished, so the page's
+            try: on_done()  # status poll never reads the film while it still says "no gallery"
             except Exception: pass
+        DL["running"] = False; DL["finished_at"] = time.time()
