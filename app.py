@@ -5,6 +5,7 @@ import db
 import resolution as resmod
 import subtitles as submod
 import tpdb
+import jav
 import focus as focusmod
 import gallery as gallerymod
 import mkvtag
@@ -3091,7 +3092,7 @@ def run_cast_roles_job(key, wait=0, tmdb_gap=0.3):
                         filled_cast = False
                         if (row["kind"] or "") == "scene":
                             # Scenes: ThePornDB performers only (no character names there)
-                            if row["tpdb_id"]:
+                            if row["tpdb_id"] and not jav.is_jav_id(row["tpdb_id"]):
                                 try:
                                     token = db.get_setting(c, "tpdb_token", "") or db.get_setting(c, "tpdb_key", "") or ""
                                     if token:
@@ -4523,6 +4524,7 @@ def apply_scene(c, fid, s, keep=(), override=False):
         if "year" in unlock or "release_date" in unlock: unlock |= {"year", "release_date"}
         upd["edited_fields"] = json.dumps(sorted(locked - unlock))
     upd.update(kind="scene", tpdb_checked=time.time(), updated_at=time.time())
+    if upd.get("tpdb_id"): upd.update(jav_label=None, jav_series=None, jav_genres=None)  # a ThePornDB match is not a JAV release
     c.execute(f"UPDATE films SET {','.join(k + '=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
     for t in f["tags"]: db.add_tag_if_absent(c, fid, t, "Content", source="tpdb")
     db.set_primary_genre(c, fid, "Hardcore", only_if_empty=True)
@@ -4531,6 +4533,110 @@ def apply_scene(c, fid, s, keep=(), override=False):
 def is_review(c, fid):
     r = c.execute("SELECT COALESCE(notes,'') FROM films WHERE id=?", (fid,)).fetchone()
     return bool(r) and "Review by hand" in r[0]
+
+# ---------- JAV (jav.py): R18.dev / FANZA / JavDB by product code; Minnano-AV performer profiles ----------
+JAVP = {}  # actress profile cache for this session: FANZA id / Japanese name -> (profile, source, note)
+
+@app.post("/api/person/<int:pid>/jav")
+def person_jav(pid):
+    """{url: minnano-av.com/actressNNN.html} (or blank = search Minnano-AV by the stored Japanese name / FANZA id):
+    rebuild this performer's profile from Minnano-AV. Hand edits and a hand-set photo are kept; aliases are add-only."""
+    c = C(); jav.migrate_people(c)
+    row = c.execute("SELECT * FROM people WHERE id=?", (pid,)).fetchone()
+    if not row: return jsonify(error="not found"), 404
+    url = ((request.get_json(silent=True) or {}).get("url") or "").strip()
+    try:
+        if url:
+            prof = jav.minnano_by_url(url)
+            if not prof: return jsonify(error="Not a Minnano-AV actress page (https://www.minnano-av.com/actressNNNN.html)"), 400
+            if row["fanza_actress_id"] and prof.get("fanza_id") and prof["fanza_id"] != row["fanza_actress_id"]:
+                return jsonify(error=f"That Minnano-AV page is a different actress (FANZA id {prof['fanza_id']}, this person has {row['fanza_actress_id']})"), 409
+            src = "minnano"
+        else:
+            if not (row["name_ja"] or row["fanza_actress_id"]): return jsonify(error="No Japanese name or FANZA id stored for this person; paste her Minnano-AV link"), 400
+            prof, src, note = jav.profile_for(dict(name_ja=row["name_ja"], fanza_id=row["fanza_actress_id"]))
+            if not prof: return jsonify(error=note or "No Minnano-AV profile found"), 404
+    except jav.MinnanoBlocked as e: return jsonify(error=str(e)), 502
+    except Exception as e: return jsonify(error=f"Could not reach Minnano-AV: {e}"), 502
+    a = dict(fanza_id=row["fanza_actress_id"] or prof.get("fanza_id"), name=row["name"], name_ja=row["name_ja"] or prof.get("name_ja"), name_kana=row["name_kana"])
+    res = jav.apply_actress(c, a, prof, src, photo_dir=os.path.join(POSTERS_DIR, "people"), save_photo=True); c.commit()
+    return jsonify(ok=True, source=src, **(res or {}))
+
+def is_jav_release(s): return isinstance(s, dict) and s.get("_source") == "jav"
+
+def jav_people(c, fid, r):
+    """Library people for a release's actresses (FANZA id first, Minnano-AV profile, aliases add-only).
+    -> (cast names in the library's spelling, notes)."""
+    names, notes = [], []
+    review = is_review(c, fid)
+    for a in r.get("actresses") or []:
+        prof, src, note = (None, None, None) if review else jav.profile_for(a, JAVP)
+        if note and note not in notes: notes.append(note)
+        if not a.get("fanza_id") and not prof:  # no actress id and no profile (e.g. an amateur 'YURI'): credit only, no person row
+            n = a.get("name") or a.get("name_ja")
+            if n and n not in names: names.append(n)
+            continue
+        try:
+            res = jav.apply_actress(c, a, prof, src, photo_dir=os.path.join(POSTERS_DIR, "people"), allow_photo=not review, save_photo=True)
+        except Exception as e:
+            res = None; notes.append(f"{a.get('name') or a.get('name_ja')}: profile not saved ({type(e).__name__})")
+        n = (res or {}).get("name") or a.get("name") or (prof or {}).get("romaji") or a.get("name_ja")
+        if res and res.get("skipped_aliases"): notes.append(f"{n}: alias(es) {', '.join(res['skipped_aliases'])} not added (another person has that name)")
+        if n and n not in names: names.append(n)
+    return names, notes
+
+def jav_fields(c, r, cast):
+    title = r.get("title") or r.get("title_ja")
+    date = r.get("release_date")
+    return dict(title=f"{r['code']} {title}".strip() if title else r["code"], original_title=r.get("title_ja") or None,
+                studio=jav.nice_studio(r.get("maker")) or r.get("maker_ja") or jav.nice_studio(r.get("label")), release_date=date,
+                year=int(date[:4]) if date else None, director=r.get("director"), cast_=", ".join(cast) or None, runtime=r.get("runtime"),
+                plot=r.get("plot"), poster=r.get("cover"), poster_wide=r.get("cover"), tpdb_id=jav.ID_PREFIX + r["code"],
+                tags=jav.genre_tags(r.get("genres"), [x[0] for x in c.execute("SELECT name FROM tags")]))
+
+def apply_jav(c, fid, r, keep=(), override=False):
+    """Apply a JAV release (jav.lookup) to a film: the same lock rules as apply_scene (hand edits kept on background matches,
+    replaced on an explicit Load except `keep` and a hand-edited poster). Tags are only added. Stores tpdb_id='jav:<CODE>'."""
+    cast, notes = jav_people(c, fid, r)
+    f = jav_fields(c, r, cast)
+    locked = set(json.loads((c.execute("SELECT edited_fields FROM films WHERE id=?", (fid,)).fetchone() or [None])[0] or "[]"))
+    ed = (set(keep) | ({"poster", "poster_wide"} if "poster" in locked or "poster_wide" in locked else set())) if override else locked | set(keep)
+    if ed & {"year", "release_date"}: ed |= {"year", "release_date"}
+    upd = {k: v for k, v in f.items() if k != "tags" and k not in POSTER_NEVER and v not in (None, "") and k not in ed}
+    if is_review(c, fid): upd.pop("poster", None); upd.pop("poster_wide", None)
+    if upd.get("studio"): upd["studio"] = db.canon_studio(upd["studio"], c)
+    if upd.get("studio") and keep_parent_studio(c, fid, r, upd["studio"], explicit=override): upd.pop("studio")
+    if override:
+        unlock = (set(upd) | {"tpdb_id"}) - set(keep)
+        if "year" in unlock or "release_date" in unlock: unlock |= {"year", "release_date"}
+        upd["edited_fields"] = json.dumps(sorted(locked - unlock))
+    upd.update(jav_label=r.get("label"), jav_series=r.get("series"),
+               jav_genres=json.dumps(dict(source=r.get("source_name"), en=r.get("genres") or [], ja=r.get("genres_ja") or [], url=r.get("url"),
+                                          content_id=r.get("content_id")), ensure_ascii=False))
+    cur = c.execute("SELECT COALESCE(custom_poster,'') cp FROM films WHERE id=?", (fid,)).fetchone()
+    if upd.get("poster_wide") and not (cur and cur["cp"]) and "poster_focus_x" not in locked:
+        upd.update(poster_focus_x=1.0, poster_focus_src=upd["poster_wide"], poster_focus_method="jav cover")  # front cover = right half
+    upd.update(kind="scene", tpdb_checked=time.time(), updated_at=time.time())
+    c.execute(f"UPDATE films SET {','.join(k + '=?' for k in upd)} WHERE id=?", list(upd.values()) + [fid])
+    for t in f["tags"]: db.add_tag_if_absent(c, fid, t, "Content", source="jav")
+    db.set_primary_genre(c, fid, "Hardcore", only_if_empty=True)
+    return notes
+
+def jav_for_film(c, fid, raw=""):
+    """JAV release for a Load/Fetch: typed code / link / 'jav:<code>', or (blank) the code in the file name or the current match.
+    -> (release or None, explicit: bool, wanted: dict or None)."""
+    want = jav.parse_input(raw)
+    if want: return jav.lookup(**want), True, want
+    if (raw or "").strip(): return None, False, None
+    cur = (c.execute("SELECT COALESCE(tpdb_id,'') FROM films WHERE id=?", (fid,)).fetchone() or [""])[0]
+    if jav.is_jav_id(cur): want = dict(code=jav.code_of_id(cur))
+    elif cur.strip(): return None, False, None  # already a ThePornDB match: a code-like name ("Bic_876") must not replace it
+    else:
+        p = c.execute("SELECT path FROM files WHERE film_id=? ORDER BY id LIMIT 1", (fid,)).fetchone()
+        code = jav.parse_code(p[0]) if p else None
+        if not code and p: code = jav.parse_code(os.path.basename(os.path.dirname(p[0])))
+        want = dict(code=code) if code else None
+    return (jav.lookup(**want) if want else None), False, want
 
 TPC = {}  # candidate cache: (film id, query) -> result
 @app.get("/api/films/<int:fid>/tpdb/candidates")
@@ -4549,8 +4655,10 @@ def tpdb_candidates(fid):
     key = (fid, q, cur_id, src)
     if key not in TPC or request.args.get("refresh"):
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(2) as ex:  # current match by id and the candidate search run in parallel
-            fc = ex.submit(tpdb.get_scene, token, cur_id) if cur_id else None
+        jcode = jav.code_of_id(cur_id) or jav.parse_code(q or "") or (jav.parse_code(p[0]) if p else None)
+        with ThreadPoolExecutor(3) as ex:  # current match by id and the candidate search run in parallel
+            fj = ex.submit(jav.lookup, jcode) if jcode else None
+            fc = ex.submit(tpdb.get_scene, token, cur_id) if cur_id and not jav.is_jav_id(cur_id) else None
             fs = ex.submit(tpdb.candidates, token, src, query=q, limit=int(request.args.get("limit", 8)))
             try: r = fs.result()
             except Exception as e: return jsonify(error=tpdb_err(e)), 502
@@ -4558,14 +4666,26 @@ def tpdb_candidates(fid):
             if fc:
                 try: cur = fc.result() or None
                 except Exception: cur = None
-        TPC[key] = dict(r, current=cur)
+            jr = None
+            if fj:
+                try: jr = fj.result() or None
+                except Exception: jr = None
+        TPC[key] = dict(r, current=cur, jav=jr)
     r = TPC[key]; img = not is_review(c, fid)
     res = [dict(tpdb.brief(e["scene"], img), score=e["score"], why=e["why"], confident=e["confident"]) for e in r["results"]]
+    jr = r.get("jav")
+    if jr:
+        jb = jav.brief(jr, img)
+        if jav.is_jav_id(cur_id) and jb["id"].lower() == cur_id.lower(): r = dict(r, current=None); cur_jav = jb
+        else: cur_jav = None; res.insert(0, dict(jb, score="", why=[f"JAV code {jr['code']} ({jr['source_name']})"], confident=True))
+    else: cur_jav = None
+    if cur_id and cur_jav:
+        res.insert(0, dict(cur_jav, score="", why=["current match"], confident=False, current=True)); cur_id = ""
     if cur_id:
         res = [x for x in res if str(x.get("id")) != cur_id]
         if r.get("current"): res.insert(0, dict(tpdb.brief(r["current"], img), score="", why=["current match"], confident=False, current=True))
         else: res.insert(0, dict(id=cur_id, title="(current match could not be loaded from ThePornDB)", performers=[], current=True, score="", why=[], confident=False))
-    return jsonify(query=r["query"], review=not img, file=os.path.basename(p[0]) if p else None, matched=bool(cur_id), results=res)
+    return jsonify(query=r["query"], review=not img, file=os.path.basename(p[0]) if p else None, matched=bool(f["tid"].strip()), results=res)
 
 def scene_query(f):
     """Pseudo path for a matched scene from its DB fields: '<Studio>/<YYYY-MM-DD> <performers> <title>.mp4'
@@ -4592,9 +4712,24 @@ def tpdb_err(e):
 def tpdb_apply(fid):
     """{tpdb_id: id/URL or blank (= look up from the filename), keep: [fields changed in the edit window]}"""
     c = C(); token = db.get_setting(c, "tpdb_key", "")
-    if not token: return jsonify(error="No ThePornDB API token set in Settings (free at theporndb.net)"), 400
     if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone(): return jsonify(error="not found"), 404
     d = request.json or {}
+    try: jr, jexp, jwant = jav_for_film(c, fid, d.get("tpdb_id") or "")
+    except Exception as e: jr, jexp, jwant = None, bool(jav.parse_input(d.get("tpdb_id") or "")), None
+    if jr:  # JAV code / R18.dev / DMM / JavDB link, or a JAV code in the file name: the same Hard Match pass as ThePornDB
+        hm = hard_match(c, fid, jr, keep=[k for k in d.get("keep", []) if k in FILM_FIELDS and k != "tpdb_id"],
+                        override=jexp and d.get("override", True) is not False, rename=d.get("rename", True))
+        j = get_film(fid).get_json(); j["soft_why"] = hm["soft"]; j["renamed"] = hm["renamed"]
+        j["source"] = "jav"; j["source_name"] = jr["source_name"]; j["jav_code"] = jr["code"]
+        if hm["note"]: j["rename_note"] = hm["note"]
+        if hm.get("jav_notes"): j["jav_notes"] = hm["jav_notes"]
+        if hm["mkv"]: j["mkv_status"] = hm["mkv"]["status"]; j["mkv_note"] = hm["mkv"]["note"]
+        return jsonify(j)
+    if jexp:
+        code = (jwant or {}).get("code") or (d.get("tpdb_id") or "").strip()
+        why = "; ".join(f"{jav.SOURCE_NAMES.get(k, k)}: {v}" for k, v in jav.LAST_ERRORS.items())
+        return jsonify(error=f"No JAV source has {code} (tried R18.dev, FANZA, JavDB)" + (f" - {why}" if why else "")), 404
+    if not token: return jsonify(error="No ThePornDB API token set in Settings (free at theporndb.net)"), 400
     try: sid = tpdb.parse_id(d.get("tpdb_id") or "")
     except ValueError as e: return jsonify(error=str(e)), 400
     try:
@@ -4618,8 +4753,11 @@ def hard_match(c, fid, s, keep=(), override=False, rename=True, skip_held=False)
     2) rename + move the file and folder to '<scenes root>/<Studio>/<standard name>' (rename_scene_file), 3) set the flag
     from soft_match_info, the one orange-flag rule. A match that is not renamed stays Soft and says why (note).
     skip_held: the scan never renames [Hold rename] / Review by hand scenes. Returns dict(renamed, note, mkv, soft)."""
-    apply_scene(c, fid, s, keep=keep, override=override); c.commit()
-    out = dict(renamed=0, note=None, mkv=None, soft=None)
+    jn = None
+    if is_jav_release(s): jn = apply_jav(c, fid, s, keep=keep, override=override)
+    else: apply_scene(c, fid, s, keep=keep, override=override)
+    c.commit()
+    out = dict(renamed=0, note=None, mkv=None, soft=None, jav_notes=jn or None)
     if rename and not (skip_held and (rename_held(c, fid) or is_review(c, fid))):
         try:
             n, note, mkv = rename_scene_file(c, fid); out.update(renamed=n, note=note, mkv=mkv)
@@ -6386,6 +6524,17 @@ def run_tpdb_job(token, ids):
             try:
                 p = c.execute("SELECT path FROM files WHERE film_id=? ORDER BY id LIMIT 1", (fid,)).fetchone()
                 TP["current"] = os.path.basename(p[0]) if p else ""
+                jcode = (jav.parse_code(p[0]) or jav.parse_code(os.path.basename(os.path.dirname(p[0])))) if p else None
+                jr = None
+                if jcode:
+                    try: jr = jav.lookup(jcode)
+                    except Exception: jr = None
+                if jr:  # JAV: R18.dev / FANZA / JavDB by product code, same Hard Match pass (apply -> studio -> rename -> flag)
+                    hm = hard_match(c, fid, jr, skip_held=True); TP["matched"] += 1; TP["jav"] = TP.get("jav", 0) + 1
+                    if hm["renamed"]: TP["renamed"] = TP.get("renamed", 0) + 1
+                    if hm["soft"] == "not renamed": TP["rename_waiting"] = TP.get("rename_waiting", 0) + 1
+                    c.execute("UPDATE films SET tpdb_checked=? WHERE id=?", (time.time(), fid)); c.commit(); TP["done"] += 1
+                    continue
                 rl.wait(); r = tpdb.identify(token, p[0]) if p else None
                 # A match is a Hard Match: applied AND renamed in one pass (hard_match), never details-only. Confident but
                 # ambiguous results (another scene within 1 point) are not applied; they stay for Find… to pick.
@@ -6575,7 +6724,7 @@ def tpdb_refresh_images():
     c = C(); token = db.get_setting(c, "tpdb_key", "")
     if not token: return jsonify(error="No ThePornDB API token set in Settings"), 400
     if IMG.get("running"): return jsonify(error="Already running"), 409
-    ids = [r[0] for r in c.execute("SELECT id FROM films WHERE kind='scene' AND COALESCE(tpdb_id,'')<>'' AND COALESCE(notes,'') NOT LIKE '%Review by hand%' ORDER BY id")]
+    ids = [r[0] for r in c.execute("SELECT id FROM films WHERE kind='scene' AND COALESCE(tpdb_id,'')<>'' AND tpdb_id NOT LIKE 'jav:%' AND COALESCE(notes,'') NOT LIKE '%Review by hand%' ORDER BY id")]
     IMG.clear(); IMG.update(running=True, kind="tpdb_images", done=0, total=len(ids), wide=0, poster=0, unchanged=0, missing=0, errors=0, error=None, cancel=False)
     threading.Thread(target=run_img_job, args=(token, ids), daemon=True).start()
     return jsonify(IMG)

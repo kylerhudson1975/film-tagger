@@ -136,6 +136,9 @@ def parse_id(v):
     """ThePornDB scene id from a UUID/numeric id/slug or a theporndb.net/scenes/<id-or-slug> URL."""
     s = (v or "").strip()
     if not s: return None
+    import jav
+    j = jav.parse_input(s)  # a JAV code / R18.dev / DMM / JavDB link is stored as 'jav:<CODE>' (jav.py looks it up)
+    if j and j.get("code"): return jav.ID_PREFIX + j["code"]
     m = re.search(r"theporndb\.net/(?:[a-z]{2}/)?scenes/([^/?#\s]+)", s)
     if m: return m.group(1)
     if re.fullmatch(r"[A-Za-z0-9\-_]+", s): return s
@@ -199,7 +202,9 @@ def call(path, token, **params):
             err.tpdb_body = body
             raise err
 
-def get_scene(token, sid): return call(f"/scenes/{urllib.parse.quote(str(sid))}", token).get("data") or {}
+def get_scene(token, sid):
+    if str(sid or "").lower().startswith("jav:"): return {}  # a JAV match (jav.py), not a ThePornDB scene
+    return call(f"/scenes/{urllib.parse.quote(str(sid))}", token).get("data") or {}
 
 def lookup(token, path):
     """ThePornDB match for a file good enough to apply (auto_match_ok: confident, no close runner-up), or None."""

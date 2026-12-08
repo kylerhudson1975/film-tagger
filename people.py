@@ -380,6 +380,9 @@ def migrate(c):
     have = {r[1] for r in c.execute("PRAGMA table_info(people)")}
     for col, typ in TPDB_COLS + FAV_COLS + GALLERY_COLS:  # nullable / default 0: existing rows untouched
         if col not in have: c.execute(f"ALTER TABLE people ADD COLUMN {col} {typ}")
+    import jav as _jav
+    for col, typ in _jav.JAV_PEOPLE_COLS:  # JAV performers: Japanese name, FANZA actress id, Minnano-AV id
+        if col not in have: c.execute(f"ALTER TABLE people ADD COLUMN {col} {typ}")
     c.execute(REVIEW_SCHEMA)
     import persongallery as _pg
     c.execute(_pg.HIDE_SCHEMA)  # hidden photos in a performer gallery (files are never moved)
@@ -503,6 +506,9 @@ def apply_tpdb(c, row, p, allow_image=True, fill_only=False):
     fallback photo (used only when TMDB has none)."""
     f = tpdb_fields(p); edited = set(json.loads(row["edited_fields"] or "[]"))
     if not allow_image: f["image_url"] = None
+    if (row["source"] or "") == "jav":  # JAV performer: the Minnano-AV / FANZA profile is primary; ThePornDB only fills gaps
+        fill_only = True
+        if row["image_url"] or row["photo_file"]: f["image_url"] = None
     sets = {k: v for k, v in f.items() if k not in edited and not (k in PHOTO_AUTO and photo_locked(row))}
     if fill_only: sets = {k: v for k, v in sets.items() if v and (k == "image_url" or not row[k])}
     if not sets.get("gender") or row["gender"]: sets.pop("gender", None)  # gender is add-only: never replaces a stored value
@@ -1438,7 +1444,7 @@ def init(app, tmdb, posters_dir):
         # Re-read after the TMDB call: the first-open ThePornDB lookup runs in a background thread and may have made this a
         # ThePornDB profile meanwhile; a stale row would let the TMDB bio/source overwrite it.
         row = c.execute("SELECT * FROM people WHERE id=?", (row["id"],)).fetchone() or row
-        if not tmdb_primary and (row["source"] or "") in ("tpdb", "manual"): keep_profile = True
+        if not tmdb_primary and (row["source"] or "") in ("tpdb", "manual", "jav"): keep_profile = True
         cc = p.get("combined_credits") or {}
         keep = lambda x: (x.get("media_type") or "movie") in ("movie", "tv")
         credits = dict(cast=[_norm_combined_credit(x, "cast") for x in cc.get("cast", []) if keep(x)],
@@ -1714,7 +1720,10 @@ def init(app, tmdb, posters_dir):
                       ("ThePornDB (no TMDB person found yet)" if tpid else None))
         else:
             source = ("ThePornDB" + (" + TMDB filmography" if groups else "")) if on_tpdb else ("Manual (added by hand)" + (" + TMDB filmography" if groups else "")) if manual else ("TMDB" if tp and row["credits_json"] else None)
+            if (row["source"] or "") == "jav":
+                source = ("Minnano-AV" if row["minnano_id"] else "FANZA") + (" + ThePornDB for details it lacks" if tpid else "") + (" + TMDB filmography" if groups else "")
         return jsonify(status=status, message=msg, person=dict(
+            name_ja=row["name_ja"], name_kana=row["name_kana"], fanza_actress_id=row["fanza_actress_id"], minnano_id=row["minnano_id"],
             id=pid, name=row["name"], aka=[n for n in names if n != row["name"]], tmdb_person_id=tp, manual=bool(row["tmdb_manual"]),
             source=source, classic=classic, adult=adult, tpdb_performer_id=tpid, tpdb_manual=bool(row["tpdb_manual"]),
             tpdb_url=tpid and f"https://theporndb.net/performers/{tpid}", aliases=json.loads(row["aliases"] or "[]"),
@@ -2768,7 +2777,7 @@ def init(app, tmdb, posters_dir):
                 row = co_canon(c, pid); key = key_of(c)
                 if not key: st["error"] = "No TMDB key is set, so only library titles can be counted."; return
                 if not row["credits_json"] and (row["tmdb_person_id"] or 0) > 0:
-                    fetch(c, key, row, keep_profile=(row["source"] or "") in ("tpdb", "manual")); CO_ITEMS.clear(); row = co_canon(c, pid)
+                    fetch(c, key, row, keep_profile=(row["source"] or "") in ("tpdb", "manual", "jav")); CO_ITEMS.clear(); row = co_canon(c, pid)
                 films, missing, e = stable_all_films(c, row)
                 st.update(phase="casts", total=len(missing), done=0)
                 for t, kind in missing:
