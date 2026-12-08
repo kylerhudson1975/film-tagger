@@ -1,5 +1,7 @@
-"""Auto-rename after a ThePornDB scan only at extremely high confidence (fingerprint, or studio+date+full title+all
-performers with no close runner-up); everything else gets details only and is flagged 'rename waiting'. No network."""
+"""A ThePornDB scan match is always a Hard Match: details applied AND the file renamed to the standard name in one pass
+(app.hard_match). There is no 'details only, rename later' tier any more (that tier is what kept leaving orange Soft
+Matches behind). Ambiguous results (another scene within 1 point) are not applied at all. Held / Review by hand scenes
+get details but are never renamed by the scan. No network."""
 import os, sys, tempfile, time, unittest
 from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
@@ -49,7 +51,8 @@ class AutoRename(unittest.TestCase):
         name, title, tid, pend = self.run_job(fid, [SC])
         self.assertEqual((name, tid, pend), (STD, "s1", 0))
 
-    def test_partial_title_flagged(self):
+    def test_partial_title_hard_matched_and_renamed(self):
+        """Confident but not 'rename_safe' (partial title): used to get details only + an orange flag. Now renamed."""
         sc = dict(SC, title="Perfect Moment Bliss")
         fid, p = self.scene("GirlsOnlyPorn 2022-12-04 Alexis Crystal Agatha Vega Perfect Moment Sunset.mp4")
         with mock.patch.object(A.tpdb, "get_scene", lambda tok, sid: sc):
@@ -57,13 +60,11 @@ class AutoRename(unittest.TestCase):
             with mock.patch.object(A.tpdb, "identify", lambda tok, path: real(tok, path, fetch=fake_fetch([sc]))), mock.patch.object(A, "kick_focus", lambda: None):
                 A.TP.update(cancel=False, matched=0, skipped=0, errors=0, done=0); A.run_tpdb_job("tok", [fid])
         c = db.connect(); r = c.execute("SELECT title, tpdb_id, rename_pending FROM films WHERE id=?", (fid,)).fetchone()
-        self.assertEqual(tuple(r), ("Perfect Moment Bliss", "s1", 1))  # details applied, not renamed
-        self.assertTrue(os.path.exists(p))
-        d = self.cl.get("/api/scenes/rename-waiting").get_json()
-        self.assertEqual(d["flagged"], 1); self.assertEqual(d["items"][0]["old_name"], os.path.basename(p))
-        self.assertTrue(d["items"][0]["new_name"].endswith("Perfect Moment Bliss.mp4"))
-        self.cl.post("/api/scenes/rename-apply", json={"ids": [fid]})
-        self.assertEqual(c.execute("SELECT rename_pending FROM films WHERE id=?", (fid,)).fetchone()[0], 0)
+        self.assertEqual(tuple(r), ("Perfect Moment Bliss", "s1", 0))
+        self.assertFalse(os.path.exists(p))
+        np = c.execute("SELECT path FROM files WHERE film_id=?", (fid,)).fetchone()[0]
+        self.assertEqual(os.path.basename(np), "Girls Only Porn - 2022-12-04 - Alexis Crystal, Agatha Vega - Perfect Moment Bliss.mp4")
+        self.assertTrue(os.path.exists(np)); self.assertNotIn(fid, A.soft_match_info(c, [fid]))
         self.assertEqual(self.cl.get("/api/scenes/rename-waiting").get_json()["count"], 0)
 
     def test_held_and_review_not_renamed(self):
@@ -74,12 +75,14 @@ class AutoRename(unittest.TestCase):
             self.assertEqual(self.c.execute("SELECT COUNT(*) FROM films WHERE id=? AND rename_pending=1", (fid,)).fetchone()[0], 0)
         self.assertEqual(self.cl.get("/api/scenes/rename-waiting").get_json()["count"], 0)  # never listed
 
-    def test_runner_up_close_not_renamed(self):
+    def test_runner_up_close_not_applied(self):
+        """Two scenes score about the same: nothing is applied (no half match); the scene stays unmatched for Find…."""
         fid, p = self.scene("GirlsOnlyPorn 2022-12-04 Alexis Crystal Agatha Vega Perfect Moment.mp4")
         r = tpdb.identify("tok", p, fetch=fake_fetch([SC, TWIN]))
-        self.assertGreaterEqual(r["runner_up"], r["score"] - 1); self.assertFalse(tpdb.rename_safe(r))
+        self.assertGreaterEqual(r["runner_up"], r["score"] - 1); self.assertFalse(tpdb.auto_match_ok(r))
         name, title, tid, pend = self.run_job(fid, [SC, TWIN])
-        self.assertEqual(name, os.path.basename(p)); self.assertEqual(pend, 1)
+        self.assertEqual((name, tid, pend), (os.path.basename(p), None, 0))
+        self.assertEqual(A.soft_match_info(self.c, [fid]).get(fid), "unmatched")
 
     def test_old_matched_listed(self):
         fid, p = self.scene("old name.mp4")

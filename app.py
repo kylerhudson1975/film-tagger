@@ -4484,13 +4484,24 @@ def is_scene(c, fid):
     r = c.execute("SELECT kind FROM films WHERE id=?", (fid,)).fetchone()
     return bool(r) and r[0] == "scene"
 
-def keep_parent_studio(c, fid, s, new):
-    """True if the film already has a studio and ThePornDB's studio is a sub-label/parent of it (Kyle's link, or the
-    site's parent/network on ThePornDB), so the film keeps its own studio (e.g. folder "Devil's Film")."""
+def studio_in_library(c, name, fid=None):
+    """True when Kyle already files scenes under this studio: another scene has it, or a <scenes root>/<Studio> folder exists."""
+    k = db.studio_key(name)
+    if not k: return False
+    for (st,) in c.execute("SELECT DISTINCT studio FROM films WHERE kind='scene' AND id<>? AND COALESCE(studio,'')<>''", (fid or 0,)):
+        if any(db.studio_key(x) == k for x in st.split(",")): return True
+    return any(os.path.isdir(os.path.join(r, _safe(name, 60))) for r in (db.scene_roots(c) or []) if r)
+
+def keep_parent_studio(c, fid, s, new, explicit=False):
+    """True if the film already has a studio and ThePornDB's studio is a sub-label/parent of it, so the film keeps its own
+    studio (e.g. folder "Devil's Film"). Kyle's own studio link always counts. ThePornDB's parent/network only counts for
+    background matching, and only when Kyle has no studio/folder of his own for that site: an explicit Load (and a site
+    Kyle already files separately, e.g. 'Sis Loves Me', whose ThePornDB parent is 'Family Strokes') follows ThePornDB."""
     cur = (c.execute("SELECT COALESCE(studio,'') FROM films WHERE id=?", (fid,)).fetchone() or [""])[0].strip()
     if not cur or db.studio_key(cur) == db.studio_key(new): return False
     ck = {db.studio_key(n) for n in db.studio_names(cur, c)}
     if db.studio_key(new) in {db.studio_key(x) for x in db.related_studios(cur, c)}: return True
+    if explicit or studio_in_library(c, new, fid): return False
     site = (s or {}).get("site") or {}
     fam = [site.get(k, {}).get("name") for k in ("parent", "network") if isinstance(site.get(k), dict)]
     return any(db.studio_key(x) in ck for x in fam if x)
@@ -4506,7 +4517,7 @@ def apply_scene(c, fid, s, keep=(), override=False):
     upd = {k: v for k, v in f.items() if k != "tags" and k not in POSTER_NEVER and v not in (None, "") and k not in ed}
     if is_review(c, fid): upd.pop("poster", None); upd.pop("poster_wide", None)  # possibly-underage review flag: never fetch images
     if upd.get("studio"): upd["studio"] = db.canon_studio(upd["studio"], c)  # 'angels.love' -> 'Angels Love'
-    if upd.get("studio") and keep_parent_studio(c, fid, s, upd["studio"]): upd.pop("studio")  # never swap Kyle's studio for a sub-label
+    if upd.get("studio") and keep_parent_studio(c, fid, s, upd["studio"], explicit=override): upd.pop("studio")  # never swap Kyle's studio for a sub-label
     if override:  # unlock what Load just replaced (and the id it loaded); same-session edits and a hand-edited poster stay locked
         unlock = (set(upd) | {"tpdb_id"}) - set(keep)
         if "year" in unlock or "release_date" in unlock: unlock |= {"year", "release_date"}
@@ -4590,18 +4601,46 @@ def tpdb_apply(fid):
         if sid: s = tpdb.get_scene(token, sid)
         else:
             p = c.execute("SELECT path FROM files WHERE film_id=? ORDER BY id LIMIT 1", (fid,)).fetchone()
-            s = tpdb.lookup(token, p[0]) if p else None
+            s = tpdb.lookup(token, p[0]) if p else None  # same bar as the scan (tpdb.auto_match_ok)
             if s: s = tpdb.get_scene(token, s.get("id") or s.get("_id")) or s
         if not s: return jsonify(error="No ThePornDB match (no confident match; use Find… to pick a candidate)"), 404
     except Exception as e: return jsonify(error=tpdb_err(e)), 502
-    apply_scene(c, fid, s, keep=[k for k in d.get("keep", []) if k in FILM_FIELDS], override=bool(sid))  # Load of a given id replaces locked fields; blank id (filename lookup) keeps them
-    c.execute("UPDATE films SET rename_pending=0 WHERE id=?", (fid,)); c.commit()  # Loaded: no longer 'rename waiting'
-    mkv = None
-    if d.get("rename", True):
-        try: mkv = rename_scene_file(c, fid)[2]
-        except OSError as e: return jsonify(error=f"Matched, but the file could not be renamed: {e}"), 500
-    if not mkv: return get_film(fid)
-    j = get_film(fid).get_json(); j["mkv_status"] = mkv["status"]; j["mkv_note"] = mkv["note"]; return jsonify(j)
+    # Load of a given id replaces locked fields; blank id (filename lookup) or {override:false} (Fetch refresh) keeps them
+    hm = hard_match(c, fid, s, keep=[k for k in d.get("keep", []) if k in FILM_FIELDS and k != "tpdb_id"], override=bool(sid) and d.get("override", True) is not False,
+                    rename=d.get("rename", True))
+    j = get_film(fid).get_json(); j["soft_why"] = hm["soft"]; j["renamed"] = hm["renamed"]
+    if hm["note"]: j["rename_note"] = hm["note"]
+    if hm["mkv"]: j["mkv_status"] = hm["mkv"]["status"]; j["mkv_note"] = hm["mkv"]["note"]
+    return jsonify(j)
+
+def hard_match(c, fid, s, keep=(), override=False, rename=True, skip_held=False):
+    """THE one path for every ThePornDB match (scan, Fetch, Load, Use): 1) apply the scene, studio included (apply_scene),
+    2) rename + move the file and folder to '<scenes root>/<Studio>/<standard name>' (rename_scene_file), 3) set the flag
+    from soft_match_info, the one orange-flag rule. A match that is not renamed stays Soft and says why (note).
+    skip_held: the scan never renames [Hold rename] / Review by hand scenes. Returns dict(renamed, note, mkv, soft)."""
+    apply_scene(c, fid, s, keep=keep, override=override); c.commit()
+    out = dict(renamed=0, note=None, mkv=None, soft=None)
+    if rename and not (skip_held and (rename_held(c, fid) or is_review(c, fid))):
+        try:
+            n, note, mkv = rename_scene_file(c, fid); out.update(renamed=n, note=note, mkv=mkv)
+        except OSError as e:
+            out["note"] = f"Matched, but the file could not be renamed: {e}"
+    why = soft_match_info(c, [fid]).get(fid)
+    c.execute("UPDATE films SET rename_pending=? WHERE id=?", (1 if why == "not renamed" else 0, fid)); c.commit()
+    out["soft"] = why
+    if why == "not renamed" and not out["note"]:
+        out["note"] = "Matched, but the file is still not at its standard name: " + rename_block_reason(c, fid)
+    return out
+
+def rename_block_reason(c, fid):
+    """Why rename_scene_file left a matched scene's file where it is (for the Soft-match note)."""
+    rows = c.execute("SELECT path FROM files WHERE film_id=? ORDER BY id", (fid,)).fetchall()
+    if not rows: return "no file on record"
+    p = rows[0][0]; root = next((r for r in db.scene_roots(c) if db.under(p, r)), None)
+    if not root: return "the file is not under a Porn Scenes library folder"
+    if not os.path.exists(p): return "the file is missing on disk"
+    if not db.same_drive(p, root): return "it would be a cross-drive move"
+    return "the standard name is taken by another file, or the file is in use"
 
 def _safe(s, n=80):
     s = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", s or "").strip().rstrip(". ")
@@ -6348,18 +6387,19 @@ def run_tpdb_job(token, ids):
                 p = c.execute("SELECT path FROM files WHERE film_id=? ORDER BY id LIMIT 1", (fid,)).fetchone()
                 TP["current"] = os.path.basename(p[0]) if p else ""
                 rl.wait(); r = tpdb.identify(token, p[0]) if p else None
-                s = r["scene"] if r and r.get("confident") else None  # same as lookup(): details only on a confident match
+                # A match is a Hard Match: applied AND renamed in one pass (hard_match), never details-only. Confident but
+                # ambiguous results (another scene within 1 point) are not applied; they stay for Find… to pick.
+                s = r["scene"] if tpdb.auto_match_ok(r) else None
+                if r and r.get("confident") and not s: TP["ambiguous"] = TP.get("ambiguous", 0) + 1
                 if s:
                     rl.wait(); s = tpdb.get_scene(token, s.get("id") or s.get("_id")) or s
-                    apply_scene(c, fid, s); TP["matched"] += 1; c.commit()
-                    if tpdb.rename_safe(r) and not rename_held(c, fid) and not is_review(c, fid):
-                        try:
-                            rn = rename_scene_file(c, fid)
-                            if rn[0]: TP["renamed"] = TP.get("renamed", 0) + 1
-                            if rn[2]: TP["mkv_" + rn[2]["status"]] = TP.get("mkv_" + rn[2]["status"], 0) + 1  # MKV title (never fatal)
-                        except OSError as e: TP["rename_errors"] = TP.get("rename_errors", 0) + 1; TP["error"] = f"Rename failed: {e}"
-                    if rename_waiting(c, fid):  # matched but the file still has a non-standard name: wait for a by-hand rename
-                        c.execute("UPDATE films SET rename_pending=1 WHERE id=?", (fid,)); TP["rename_waiting"] = TP.get("rename_waiting", 0) + 1
+                    hm = hard_match(c, fid, s, skip_held=True); TP["matched"] += 1
+                    if hm["renamed"]: TP["renamed"] = TP.get("renamed", 0) + 1
+                    if hm["mkv"]: TP["mkv_" + hm["mkv"]["status"]] = TP.get("mkv_" + hm["mkv"]["status"], 0) + 1  # MKV title (never fatal)
+                    if hm["soft"] == "not renamed":  # matched but the rename could not happen: stays Soft, with the reason
+                        TP["rename_waiting"] = TP.get("rename_waiting", 0) + 1
+                        if hm["note"] and "could not be renamed" in hm["note"]: TP["rename_errors"] = TP.get("rename_errors", 0) + 1; TP["error"] = hm["note"]
+                    c.execute("UPDATE films SET tpdb_checked=? WHERE id=?", (time.time(), fid))
                 else:
                     c.execute("UPDATE films SET tpdb_checked=? WHERE id=?", (time.time(), fid)); TP["skipped"] += 1
                 c.commit()

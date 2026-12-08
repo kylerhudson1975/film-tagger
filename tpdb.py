@@ -202,9 +202,9 @@ def call(path, token, **params):
 def get_scene(token, sid): return call(f"/scenes/{urllib.parse.quote(str(sid))}", token).get("data") or {}
 
 def lookup(token, path):
-    """Confident ThePornDB match for a file (fingerprint, parse, studio+date, studio+text, text), or None."""
+    """ThePornDB match for a file good enough to apply (auto_match_ok: confident, no close runner-up), or None."""
     r = identify(token, path)
-    return r["scene"] if r and r.get("confident") else None
+    return r["scene"] if auto_match_ok(r) else None
 
 def lookup_legacy(token, path):
     p = parse_name(path)
@@ -403,6 +403,15 @@ def identify(token, path, folder=None, fetch=None, site_cache=None):
         bk = str(best["scene"].get("id") or best["scene"].get("_id") or id(best["scene"]))
         best["runner_up"] = max([v for k, v in seen.items() if k != bk], default=None)  # best score of a different scene
     return best
+
+def auto_match_ok(r):
+    """A filename lookup result good enough to apply automatically (scan / Fetch). Applying always renames (Hard Match),
+    so there is no 'details only' tier: confident (is_confident), and no other scene within 1 point unless it is an
+    OSHASH fingerprint match. Anything less is left for Find… (candidates) instead of being half-applied."""
+    if not r or not r.get("scene") or not r.get("confident"): return False
+    if r.get("strategy") == "oshash" and "fingerprint" in (r.get("why") or []): return True
+    ru = r.get("runner_up")
+    return ru is None or ru < r["score"] - 1
 
 def rename_safe(r):
     """Extremely high confidence, safe to rename/move the file automatically: an OSHASH fingerprint match, or studio +

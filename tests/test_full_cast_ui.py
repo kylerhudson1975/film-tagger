@@ -41,6 +41,8 @@ def _stub_page(n=22):
         "const jsq=s=>esc(String(s??'').replace(/\\\\/g,'\\\\\\\\').replace(/'/g,\"\\\\'\"));",
         "const ROLES={director:['director','Director'],cast:['actor','Cast']};",
         "function filterPerson(){}",
+        _slice_fn("function personHref(", "document.addEventListener('auxclick'"),  # JAR-37 person links (personHref, PLINK_PASS)
+        _slice_fn("function ppIc(", "function dirNames("),
         _slice_fn("function castRoleMap(", "function splitPeople("),
         _slice_fn("function splitPeople(", "function peopleNameKey("),
         _slice_fn("function peopleNameKey(", "function castRoleFor("),
