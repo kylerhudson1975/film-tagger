@@ -6,6 +6,11 @@
 - License: GNU General Public License v2.0 (https://github.com/mikf/gallery-dl/blob/master/LICENSE)
 - Use in Film Tagger: installed from PyPI next to the app (listed in `requirements.txt`, included in the Windows installer's bundled Python) and run only as a separate program (`python -m gallery_dl`) by the Find Gallery download. Film Tagger never imports or links gallery-dl's code. Its source is available at the project link above.
 
+## pykakasi
+- Project: https://github.com/miurahr/pykakasi
+- License: GNU General Public License v3.0
+- Use in Film Tagger: optional, installed from PyPI (listed in `requirements.txt`, bundled by the Windows installer). Used only as a last-resort romaji fallback for Japanese names in JAV metadata when no English name is known.
+
 Other Python packages installed from `requirements.txt` (Flask, OpenCV, NumPy and their dependencies) keep their own licenses, found in each package's `*.dist-info` folder.
 
 

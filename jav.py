@@ -138,7 +138,7 @@ def _strip_cast_from_title(title, names):
     for _ in range(len(names) + 1):
         hit = False
         for n in names:
-            if n and t.lower().endswith(" " + n.lower()) and len(t) > len(n) + 8:
+            if n and t.lower().endswith(" " + n.lower()) and len(t) > len(n) + 1:
                 t = t[: -len(n)].rstrip(" ,.-"); hit = True
         if not hit: break
     return t
@@ -180,6 +180,11 @@ def r18_lookup(code=None, cid=None):
                 series=(d.get("series_name_en") or d.get("series_name_ja")) if d.get("series_id") else None,
                 director=", ".join(x.get("name_romaji") or x.get("name_kanji") or "" for x in d.get("directors") or [] if x.get("name_romaji") or x.get("name_kanji")) or None,
                 genres=[g.get("name_en") for g in d.get("categories") or [] if g.get("name_en")],
+                maker_id=str(d.get("maker_id") or "") or None, label_id=str(d.get("label_id") or "") or None,
+                series_id=str(d.get("series_id") or "") or None,
+                director_ids=[str(x.get("id")) for x in d.get("directors") or [] if x.get("id")],
+                director_ja=", ".join(x.get("name_kanji") or "" for x in d.get("directors") or [] if x.get("name_kanji")) or None,
+                genre_ids=[str(g.get("id") or "") for g in d.get("categories") or [] if g.get("name_en")],
                 genres_ja=[g.get("name_ja") for g in d.get("categories") or [] if g.get("name_ja")],
                 cover=d.get("jacket_full_url") or None, cover_thumb=d.get("jacket_thumb_url") or None,
                 plot=(d.get("comment_en") or "").strip() or None, actresses=acts,
@@ -226,6 +231,10 @@ def dmm_lookup(code=None, cid=None):
                     plot=None, plot_ja=d.get("description"),
                     actresses=[dict(fanza_id=str(a.get("id")), name=None, name_ja=a.get("name"), name_kana=a.get("nameRuby"), image=a.get("imageUrl"))
                                for a in d.get("actresses") or []],
+                    maker_id=str((d.get("maker") or {}).get("id") or "") or None, label_id=str((d.get("label") or {}).get("id") or "") or None,
+                    series_id=str((d.get("series") or {}).get("id") or "") or None,
+                    director_ids=[str(x.get("id")) for x in d.get("directors") or [] if x.get("id")],
+                    genre_ids=[str(g.get("id")) for g in d.get("genres") or [] if g.get("name")],
                     url=f"https://video.dmm.co.jp/av/content/?id={d.get('id')}")
     return None
 
@@ -272,8 +281,277 @@ def javdb_lookup(code=None, vid=None):
                 release_date=_txt(info.get("日期", ""))[:10] or None, runtime=int(rt.group(1)) if rt else None,
                 maker=JAVDB_MAKERS.get(mk or "", mk if mk and all(ord(ch) < 128 for ch in mk) else None), maker_ja=mk,
                 label=_txt(info.get("發行", "")) or None, series=_txt(info.get("系列", "")) or None, director=_txt(info.get("導演", "")) or None,
-                genres=[JAVDB_GENRES[g] for g in gj if g in JAVDB_GENRES], genres_ja=gj, cover=cv.group(1) if cv else None, cover_thumb=None,
+                genres=[], genres_ja=gj, cover=cv.group(1) if cv else None, cover_thumb=None,  # genres -> English in englishify
                 plot=None, actresses=acts, url=f"{JAVDB}/v/{vid}")
+
+# ---------------------------------------------------------------- English always (Kyle's rule, 2026-12-07)
+# JAV metadata is filled in English. Japanese stays only as the Original Title (title_ja) next to the English title.
+# Order for names (studio, label, series, director, performer): English from the source -> learned/seeded English-name table
+# (jav_names, filled from every R18.dev record by FANZA id and Japanese name) -> romaji of the kana reading -> Google Translate.
+# Titles: English from the source, else Google Translate's public endpoint (client=gtx, no key), cached in jav_tr.
+JP_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f\u3005\u3006]")
+KANA_ONLY = re.compile(r"^[\u3040-\u30ff\u30fc\s\u3000・･]+$")
+
+def has_jp(s): return bool(s) and bool(JP_RE.search(str(s)))
+
+# Seeded English names (R18.dev maker/label English names) for common makers, used before anything is learned.
+SEED_NAMES = {
+    "SODクリエイト": "SOD Create", "エスワン ナンバーワンスタイル": "S1 No.1 Style", "ムーディーズ": "Moodyz", "アイデアポケット": "Idea Pocket",
+    "プレステージ": "Prestige", "マドンナ": "Madonna", "アタッカーズ": "Attackers", "ワンズファクトリー": "Wanz Factory", "本中": "Honnaka",
+    "ダスッ！": "Das!", "ダスッ!": "Das!", "ワープエンタテインメント": "Waap Entertainment", "溜池ゴロー": "Tameike Goro",
+    "オーロラプロジェクト・アネックス": "Aurora Project Annex", "ケイ・エム・プロデュース": "KMP", "ドグマ": "Dogma", "ピーターズ": "Peters",
+    "クリスタル映像": "Crystal", "アリスJAPAN": "Alice JAPAN", "マックスエー": "Max-A", "マックス・エー": "Max-A", "セレブの友": "Serebu No Tomo",
+    "グローリークエスト": "Glory Quest", "プラネットプラス": "Planet Plus", "kawaii*": "kawaii*", "プレミアム": "Premium", "Fitch": "Fitch",
+    "ながえSTYLE": "Nagae Style", "マザー": "Mother", "エムズビデオグループ": "M's Video Group", "h.m.p": "h.m.p", "ビーフリー": "Befree",
+    "溜池ゴロー ": "Tameike Goro", "ROOKIE": "ROOKIE", "ヒビノ": "Hibino", "サディスティックヴィレッジ": "Sadistic Village",
+    "ワープ": "Waap Entertainment", "hmp": "h.m.p", "桃太郎映像出版": "Momotaro Eizo", "ビビアン": "Vivian",
+}
+SEED_GENRES = {  # Japanese (FANZA) / Chinese (JavDB) genre -> R18.dev English genre
+    "巨乳": "Big Tits", "爆乳": "Huge Tits", "美乳": "Big Tits", "貧乳・微乳": "Small Tits", "中出し": "Creampie", "中出": "Creampie",
+    "ごっくん": "Cum Swallowing", "顔射": "Facials", "顏射": "Facials", "ぶっかけ": "Bukkake", "潮吹き": "Squirting", "パイズリ": "Titty Fuck",
+    "フェラ": "Blowjob", "イラマチオ": "Deep Throating", "手コキ": "Handjob", "騎乗位": "Cowgirl", "ドキュメンタリー": "Documentary",
+    "単体作品": "Featured Actress", "ハイビジョン": "Hi-Def", "4時間以上作品": "Over 4 Hours", "デジモ": "Digital Mosaic", "独占配信": "Exclusive Distribution",
+    "ドラマ": "Drama", "人妻・主婦": "Married Woman", "人妻": "Married Woman", "熟女": "Mature Woman", "素人": "Amateur", "アマチュア": "Amateur",
+    "女子校生": "Schoolgirl", "制服": "School Uniform", "OL": "Office Lady", "看護婦・ナース": "Nurse", "女教師": "Teacher", "メイド": "Maid",
+    "姉・妹": "Older Sister", "近親相姦": "Incest", "寝取り・寝取られ・NTR": "NTR", "3P・4P": "Threesome / Foursome", "乱交": "Orgy",
+    "レズキス": "Lesbian Kiss", "レズビアン": "Lesbian", "アナル": "Anal", "淫語": "Dirty Words", "主観": "POV", "企画": "Variety",
+    "ベスト・総集編": "Best, Omnibus", "デビュー作品": "Debut Production", "美少女": "Beautiful Girl", "スレンダー": "Slender", "尻フェチ": "Big Asses",
+    "脚フェチ": "Leg Fetish", "パンスト・タイツ": "Pantyhose", "ボンテージ": "Bondage", "縛り・緊縛": "Bondage", "辱め": "Humiliation", "羞恥": "Shame",
+    "ナンパ": "Nampa", "ハメ撮り": "POV", "ローション・オイル": "Lotion", "コスプレ": "Cosplay", "水着": "Swimsuits", "めがね": "Glasses",
+    "お姉さん": "Older Sister", "姉": "Older Sister", "妹": "Younger Sister", "ギャル": "Gal",
+    "業餘": "Amateur", "美臀": "Big Asses", "苗條": "Slim", "姐姐": "Older Sister", "アイドル・芸能人": "Idol & Celebrity", "女優ベスト・総集編": "Best, Omnibus", "キス・接吻": "Kiss Kiss",
+}
+_KANA = {
+"きゃ":"kya","きゅ":"kyu","きょ":"kyo","しゃ":"sha","しゅ":"shu","しょ":"sho","ちゃ":"cha","ちゅ":"chu","ちょ":"cho",
+"にゃ":"nya","にゅ":"nyu","にょ":"nyo","ひゃ":"hya","ひゅ":"hyu","ひょ":"hyo","みゃ":"mya","みゅ":"myu","みょ":"myo",
+"りゃ":"rya","りゅ":"ryu","りょ":"ryo","ぎゃ":"gya","ぎゅ":"gyu","ぎょ":"gyo","じゃ":"ja","じゅ":"ju","じょ":"jo",
+"びゃ":"bya","びゅ":"byu","びょ":"byo","ぴゃ":"pya","ぴゅ":"pyu","ぴょ":"pyo",
+"ふぁ":"fa","ふぃ":"fi","ふぇ":"fe","ふぉ":"fo","てぃ":"ti","でぃ":"di","うぃ":"wi","うぇ":"we","うぉ":"wo",
+"ゔぁ":"va","ゔぃ":"vi","ゔぇ":"ve","ゔぉ":"vo","ゔ":"vu","しぇ":"she","ちぇ":"che","じぇ":"je",
+"あ":"a","い":"i","う":"u","え":"e","お":"o","か":"ka","き":"ki","く":"ku","け":"ke","こ":"ko",
+"さ":"sa","し":"shi","す":"su","せ":"se","そ":"so","た":"ta","ち":"chi","つ":"tsu","て":"te","と":"to",
+"な":"na","に":"ni","ぬ":"nu","ね":"ne","の":"no","は":"ha","ひ":"hi","ふ":"fu","へ":"he","ほ":"ho",
+"ま":"ma","み":"mi","む":"mu","め":"me","も":"mo","や":"ya","ゆ":"yu","よ":"yo",
+"ら":"ra","り":"ri","る":"ru","れ":"re","ろ":"ro","わ":"wa","ゐ":"i","ゑ":"e","を":"o","ん":"n",
+"が":"ga","ぎ":"gi","ぐ":"gu","げ":"ge","ご":"go","ざ":"za","じ":"ji","ず":"zu","ぜ":"ze","ぞ":"zo",
+"だ":"da","ぢ":"ji","づ":"zu","で":"de","ど":"do","ば":"ba","び":"bi","ぶ":"bu","べ":"be","ぼ":"bo",
+"ぱ":"pa","ぴ":"pi","ぷ":"pu","ぺ":"pe","ぽ":"po","ぁ":"a","ぃ":"i","ぅ":"u","ぇ":"e","ぉ":"o","ゎ":"wa",
+}
+
+def kana_romaji(s):
+    """Hiragana/katakana -> Hepburn-ish romaji (built in; pykakasi is used for kanji when installed)."""
+    s = "".join(chr(ord(c) - 0x60) if 0x30A1 <= ord(c) <= 0x30F6 else c for c in (s or ""))
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "っ":
+            nxt = next((K_[s[i + 1:i + 1 + L]] for L in (2, 1) if s[i + 1:i + 1 + L] in _KANA), None) if (K_ := _KANA) else None
+            if nxt: out.append("t" if nxt.startswith("ch") else nxt[0])
+            i += 1; continue
+        if c == "ー":
+            v = next((ch for ch in reversed("".join(out)) if ch in "aeiou"), "")
+            out.append(v); i += 1; continue
+        if s[i:i + 2] in _KANA: out.append(_KANA[s[i:i + 2]]); i += 2; continue
+        out.append(_KANA.get(c, c)); i += 1
+    return "".join(out)
+
+def pykakasi_romaji(s):
+    """Romaji via pykakasi (optional, pure Python); None when not installed or it fails."""
+    try:
+        import pykakasi
+        parts = [x.get("hepburn") or "" for x in pykakasi.kakasi().convert(s)]
+        out = " ".join(p for p in parts if p).strip()
+        return out or None
+    except Exception:
+        return None
+
+def _title_words(s):
+    """'SOD create' -> 'SOD Create'; keeps all-caps acronyms."""
+    return " ".join(w[:1].upper() + w[1:] if w[:1].islower() else w for w in (s or "").split())
+
+# ---- Google Translate public endpoint (no key) ----
+GT_URL = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=en&dt=t&dt=rm&q="
+GT_TIMEOUT = 10
+
+def google_translate(text):
+    """-> (english, romaji) from Google Translate's public endpoint, or (None, None)."""
+    try:
+        d = json.loads(fetch(GT_URL + urllib.parse.quote(text), timeout=GT_TIMEOUT).decode("utf-8", "replace"))
+        segs = d[0] if isinstance(d, list) and d else []
+        en = "".join(x[0] for x in segs if isinstance(x, list) and x and isinstance(x[0], str)).strip() or None
+        rom = next((x[3] for x in reversed(segs) if isinstance(x, list) and len(x) > 3 and isinstance(x[3], str) and x[3]), None)
+        return en, (rom.strip() if rom else None)
+    except Exception:
+        return None, None
+
+# ---- cache tables ----
+_CACHE_READY = False
+MEM = {}  # (kind, key) -> (en, romaji, via)
+
+def _cache_db():
+    global _CACHE_READY
+    try:
+        import db
+        c = db.connect()
+        if not _CACHE_READY:
+            c.execute("CREATE TABLE IF NOT EXISTS jav_tr(src TEXT PRIMARY KEY, en TEXT, romaji TEXT, at REAL)")
+            c.execute("CREATE TABLE IF NOT EXISTS jav_names(kind TEXT, key TEXT, ja TEXT, en TEXT, src TEXT, at REAL, PRIMARY KEY(kind, key))")
+            c.commit(); _CACHE_READY = True
+        return c
+    except Exception:
+        return None
+
+def tr_cached(text):
+    """Translation (and romaji) of a Japanese text, cached in jav_tr so repeat lookups don't re-hit Google."""
+    key = " ".join((text or "").split())
+    if not key: return None, None
+    if ("tr", key) in MEM: return MEM[("tr", key)][:2]
+    c = _cache_db()
+    if c is not None:
+        try:
+            r = c.execute("SELECT en, romaji FROM jav_tr WHERE src=?", (key,)).fetchone()
+            if r and (r[0] or r[1]): MEM[("tr", key)] = (r[0], r[1], "cache"); return r[0], r[1]
+        except Exception: pass
+    en, rom = google_translate(key)
+    if (en or rom) and c is not None:
+        try: c.execute("INSERT OR REPLACE INTO jav_tr(src, en, romaji, at) VALUES(?,?,?,?)", (key, en, rom, time.time())); c.commit()
+        except Exception: pass
+    if en or rom: MEM[("tr", key)] = (en, rom, "google")
+    return en, rom
+
+def name_lookup(kind, ids=(), ja=None):
+    """English name from the learned/seeded table: by FANZA id (kind:id) first, then by the Japanese name."""
+    c = _cache_db()
+    keys = [f"id:{i}" for i in ids if i] + ([f"ja:{ja}"] if ja else [])
+    for k in keys:
+        if (kind, k) in MEM: return MEM[(kind, k)][0]
+        if c is not None:
+            try:
+                r = c.execute("SELECT en FROM jav_names WHERE kind=? AND key=?", (kind, k)).fetchone()
+                if r and r[0]: MEM[(kind, k)] = (r[0], None, "table"); return r[0]
+            except Exception: pass
+    if ja and kind in ("maker", "label", "series") and ja.strip() in SEED_NAMES: return SEED_NAMES[ja.strip()]
+    if ja and kind == "genre" and ja in SEED_GENRES: return SEED_GENRES[ja]
+    return None
+
+def name_learn(kind, en, ids=(), ja=None, src="r18"):
+    """Remember an English name seen on R18.dev (by FANZA id and by Japanese name)."""
+    if not en or has_jp(en): return
+    if kind in ("maker", "label"): en = nice_studio(en)
+    c = _cache_db()
+    if c is None: return
+    for k in [f"id:{i}" for i in ids if i] + ([f"ja:{ja}"] if ja and has_jp(ja) else []):
+        try:
+            c.execute("INSERT OR REPLACE INTO jav_names(kind, key, ja, en, src, at) VALUES(?,?,?,?,?,?)", (kind, k, ja, en, src, time.time()))
+        except Exception: pass
+    try: c.commit()
+    except Exception: pass
+
+def learn_from_r18(r):
+    if r.get("source") != "r18": return
+    name_learn("maker", r.get("maker"), [r.get("maker_id")], r.get("maker_ja"))
+    if r.get("label") and not has_jp(r.get("label")): name_learn("label", r.get("label"), [r.get("label_id")])
+    if r.get("series") and not has_jp(r.get("series")): name_learn("series", r.get("series"), [r.get("series_id")])
+    dj = [x.strip() for x in (r.get("director_ja") or "").split(",") if x.strip()]
+    de = [x.strip() for x in (r.get("director") or "").split(",") if x.strip()]
+    if len(dj) == len(de):
+        for j, e in zip(dj, de): name_learn("director", e, [], j)
+    gj = r.get("genres_ja") or []
+    ge = r.get("genres") or []
+    ids = r.get("genre_ids") or []
+    if len(gj) == len(ge):
+        for i, (j, e) in enumerate(zip(gj, ge)): name_learn("genre", e, [ids[i]] if i < len(ids) and ids[i] else [], j)
+    for a in r.get("actresses") or []:
+        if a.get("name"): name_learn("actress", a["name"], [a.get("fanza_id")], a.get("name_ja"))
+
+def _personish(s):
+    """Google translated a name as a name ('Waka Misono'), not a word ('giraffe')."""
+    w = (s or "").split()
+    return 1 <= len(w) <= 3 and all(x[:1].isupper() for x in w)
+
+def english_name(kind, value, ids=(), kana=None, person=False):
+    """English/romaji for a name that may be Japanese. person=True: romaji reading (people, directors), else a translation is
+    fine for descriptive studio/series names. Returns the value unchanged when it is already English."""
+    if not value or not has_jp(value): return value
+    en = name_lookup(kind, ids, value)
+    if en: return en
+    if KANA_ONLY.match(value):
+        rom = _title_words(kana_romaji(value))
+        if rom and not has_jp(rom): return rom
+    g_en, g_rom = tr_cached(value)
+    if person:  # Google's translation gives names in library order ('Waka Misono'); its romaji is family-first, sometimes mis-split
+        if g_en and not has_jp(g_en) and _personish(g_en): return _title_words(g_en)
+        if g_rom and not has_jp(g_rom): return western_order(_title_words(g_rom))
+        if g_en and not has_jp(g_en): return _title_words(g_en)
+    else:
+        if g_en and not has_jp(g_en): return _title_words(g_en)
+        if g_rom and not has_jp(g_rom): return _title_words(g_rom)
+    if kana and KANA_ONLY.match(kana):  # offline: romaji of the kana reading (FANZA nameRuby)
+        rom = _title_words(kana_romaji(kana))
+        if rom and not has_jp(rom): return rom
+    pk = pykakasi_romaji(value)
+    if pk and not has_jp(pk): return _title_words(pk)
+    return value  # nothing worked (offline): left as is, reported by english_notes
+
+def english_title(title_ja):
+    if not title_ja: return None
+    if not has_jp(title_ja): return title_ja
+    en, _ = tr_cached(title_ja)
+    return en if en and not has_jp(en) else None
+
+def englishify(r):
+    """Make a JAV release English (in place): title, maker, label, series, director, actress names, genres. Learns English
+    names from R18.dev records. r['english_notes'] lists fields that could not be made English."""
+    if not r: return r
+    learn_from_r18(r)
+    notes = []
+    for kind, k, idk in (("maker", "maker", "maker_id"), ("label", "label", "label_id"), ("series", "series", "series_id")):
+        v = r.get(k)
+        if has_jp(v):
+            if not r.get(k + "_ja"): r[k + "_ja"] = v
+            r[k] = english_name(kind, v, [r.get(idk)])
+            if has_jp(r[k]): r[k] = None; notes.append(k)  # never store a Japanese studio/label/series
+    if (not r.get("maker") or has_jp(r.get("maker"))) and r.get("maker_ja"):
+        m = english_name("maker", r["maker_ja"], [r.get("maker_id")])
+        if m and not has_jp(m): r["maker"] = m
+    if (not r.get("maker") or has_jp(r.get("maker"))) and r.get("label") and not has_jp(r.get("label")): r["maker"] = r["label"]
+    for k in ("maker", "label"):
+        if r.get(k) and not has_jp(r[k]): r[k] = nice_studio(r[k])
+    if has_jp(r.get("director")):
+        ids = r.get("director_ids") or []
+        parts = [x.strip() for x in r["director"].split(",") if x.strip()]
+        r["director"] = ", ".join(english_name("director", x, [ids[i]] if i < len(ids) else [], person=True) for i, x in enumerate(parts))
+        if has_jp(r["director"]): notes.append("director")
+    for a in r.get("actresses") or []:
+        if not a.get("name") or has_jp(a.get("name")):
+            a["name"] = english_name("actress", a.get("name") or a.get("name_ja"), [a.get("fanza_id")], kana=a.get("name_kana"), person=True)
+            if a.get("name") and has_jp(a["name"]): a["name"] = None  # no English/romaji: credit stays Japanese-free (omitted)
+    if not r.get("title") and r.get("title_ja"):
+        r["title"] = english_title(r["title_ja"])
+        if r["title"]:
+            r["title_translated"] = True
+            names = [a.get("name") for a in r.get("actresses") or [] if a.get("name")]
+            names += [" ".join(reversed(n.split())) for n in names if len(n.split()) == 2]
+            names += [a.get("name_ja") for a in r.get("actresses") or [] if a.get("name_ja")]
+            r["title"] = _strip_cast_from_title(r["title"], names)
+            r["title"] = r["title"][:1].upper() + r["title"][1:]
+    # genres: Japanese genre names -> English (by FANZA genre id, seeded table, translation), then Kyle's tag map
+    ge, gj, gids = list(r.get("genres") or []), list(r.get("genres_ja") or []), list(r.get("genre_ids") or [])
+    if len(ge) < len(gj):
+        known = {g.lower() for g in ge}
+        for i, j in enumerate(gj):
+            if not has_jp(j):
+                if j.lower() not in known: ge.append(j)
+                continue
+            e = name_lookup("genre", [gids[i]] if i < len(gids) and gids[i] else [], j) or JAVDB_GENRES.get(j)
+            if not e and re.search(r"[\u3040-\u30ff]", j):  # Japanese only: machine translation of Chinese genres is noisy
+                e = english_name("genre", j)
+                if has_jp(e): e = None
+            if e and e.lower() not in known: ge.append(e); known.add(e.lower())
+    r["genres"] = ge
+    if not r.get("title") or has_jp(r.get("title")): notes.append("title")
+    r["english_notes"] = notes or None
+    return r
 
 # ---------------------------------------------------------------- one call
 def lookup(code=None, cid=None, javdb=None, sources=("r18", "dmm", "javdb")):
@@ -288,6 +566,8 @@ def lookup(code=None, cid=None, javdb=None, sources=("r18", "dmm", "javdb")):
             LAST_ERRORS[s] = f"{type(e).__name__}: {e}"; r = None
         if r:
             r["source_name"] = SOURCE_NAMES[r["source"]]
+            try: englishify(r)  # Kyle's rule: JAV metadata is always filled in English
+            except Exception as e: LAST_ERRORS["english"] = f"{type(e).__name__}: {e}"
             return r
     return None
 
@@ -296,8 +576,8 @@ LAST_ERRORS = {}
 
 def brief(r, images=True):
     """Candidate-picker summary (same keys as tpdb.brief)."""
-    d = dict(id=ID_PREFIX + r["code"], title=f'{r["code"]} {r.get("title") or r.get("title_ja") or ""}'.strip(), studio=nice_studio(r.get("maker")) or r.get("maker_ja"),
-             date=r.get("release_date") or "", performers=[a.get("name") or a.get("name_ja") for a in r.get("actresses") or []],
+    d = dict(id=ID_PREFIX + r["code"], title=f'{r["code"]} {r.get("title") or ""}'.strip(), studio=next((x for x in (nice_studio(r.get("maker")), nice_studio(r.get("label"))) if x and not has_jp(x)), None),
+             date=r.get("release_date") or "", performers=[a["name"] for a in r.get("actresses") or [] if a.get("name") and not has_jp(a["name"])],
              duration=(r.get("runtime") or 0) * 60 or None, url=r.get("url"), source=r.get("source_name"))
     if images: d["thumb"] = r.get("cover_thumb") or r.get("cover")
     return d
@@ -572,7 +852,11 @@ def apply_actress(c, a, prof=None, src=None, photo_dir=None, allow_photo=True, s
     migrate_people(c)
     prof = prof or {}
     row = find_person(c, a, prof)
-    name = (row["name"] if row is not None else None) or a.get("name") or prof.get("romaji") or a.get("name_ja") or prof.get("name_ja")
+    name = (row["name"] if row is not None else None) or a.get("name") or prof.get("romaji")
+    if not name or has_jp(name):  # English/romaji name only; the Japanese name is stored in name_ja
+        ja = a.get("name_ja") or prof.get("name_ja")
+        en = english_name("actress", ja, [a.get("fanza_id")], kana=a.get("name_kana") or prof.get("name_kana"), person=True) if ja else None
+        name = en if en and not has_jp(en) else (name if name and not has_jp(name) else None)
     if not name: return None
     if row is None:
         name = " ".join(name.split())

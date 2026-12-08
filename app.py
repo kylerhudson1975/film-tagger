@@ -4573,23 +4573,26 @@ def jav_people(c, fid, r):
         prof, src, note = (None, None, None) if review else jav.profile_for(a, JAVP)
         if note and note not in notes: notes.append(note)
         if not a.get("fanza_id") and not prof:  # no actress id and no profile (e.g. an amateur 'YURI'): credit only, no person row
-            n = a.get("name") or a.get("name_ja")
+            n = a.get("name") or jav.english_name("actress", a.get("name_ja"), [], kana=a.get("name_kana"), person=True)
+            if n and jav.has_jp(n): n = None
             if n and n not in names: names.append(n)
             continue
         try:
             res = jav.apply_actress(c, a, prof, src, photo_dir=os.path.join(POSTERS_DIR, "people"), allow_photo=not review, save_photo=True)
         except Exception as e:
             res = None; notes.append(f"{a.get('name') or a.get('name_ja')}: profile not saved ({type(e).__name__})")
-        n = (res or {}).get("name") or a.get("name") or (prof or {}).get("romaji") or a.get("name_ja")
+        n = (res or {}).get("name") or a.get("name") or (prof or {}).get("romaji") or jav.english_name("actress", a.get("name_ja"), [a.get("fanza_id")], kana=a.get("name_kana"), person=True)
+        if n and jav.has_jp(n): n = None  # English/romaji only in the cast and file name
         if res and res.get("skipped_aliases"): notes.append(f"{n}: alias(es) {', '.join(res['skipped_aliases'])} not added (another person has that name)")
         if n and n not in names: names.append(n)
     return names, notes
 
 def jav_fields(c, r, cast):
-    title = r.get("title") or r.get("title_ja")
+    title = r.get("title") if r.get("title") and not jav.has_jp(r.get("title")) else None
+    if not title and r.get("title_ja") and not jav.has_jp(r.get("title_ja")): title = r.get("title_ja")
     date = r.get("release_date")
     return dict(title=f"{r['code']} {title}".strip() if title else r["code"], original_title=r.get("title_ja") or None,
-                studio=jav.nice_studio(r.get("maker")) or r.get("maker_ja") or jav.nice_studio(r.get("label")), release_date=date,
+                studio=next((x for x in (jav.nice_studio(r.get("maker")), jav.nice_studio(r.get("label")), r.get("maker_ja")) if x and not jav.has_jp(x)), None), release_date=date,
                 year=int(date[:4]) if date else None, director=r.get("director"), cast_=", ".join(cast) or None, runtime=r.get("runtime"),
                 plot=r.get("plot"), poster=r.get("cover"), poster_wide=r.get("cover"), tpdb_id=jav.ID_PREFIX + r["code"],
                 tags=jav.genre_tags(r.get("genres"), [x[0] for x in c.execute("SELECT name FROM tags")]))

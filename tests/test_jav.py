@@ -47,6 +47,14 @@ def fake_fetch(url, data=None, headers=None, timeout=20):
     if "minnano-av.com/p_actress" in url:
         assert (headers or {}).get("Referer", "").startswith("https://www.minnano-av.com/")
         return b"\xff\xd8\xff" + b"0" * 4000
+    if "translate.googleapis.com" in url:
+        q = urllib.parse.unquote(url.split("&q=")[1])
+        GT = {"一ヶ月間の禁欲の果てに": ("After a month of abstinence", None), "苺原": ("strawberry field", "Ichigohara"),
+              "葵つかさ": ("Aoi Tsukasa", "Aoi tsukasa"), "エスワン ナンバーワンスタイル": ("S-1 number one style", None)}
+        en, rom = GT.get(q, (None, None))
+        segs = [[en, q]] if en else []
+        if rom: segs.append([None, None, None, rom])
+        return json.dumps([segs]).encode()
     if "javdb.com/search" in url and "LUXU-1000" in url: return fx("javdb_search_LUXU-1000.html").encode()
     if "javdb.com/v/QnV88" in url: return fx("javdb_v_QnV88.html").encode()
     if "javdb.com" in url: return b"<html></html>"
@@ -122,7 +130,7 @@ def test_r18_lookup(env):
     r = jav.lookup("SSIS-001")
     assert r["source"] == "r18" and r["source_name"] == "R18.dev" and r["code"] == "SSIS-001" and r["content_id"] == "ssis00001"
     assert r["title"].startswith("After Abstaining From Sex") and not r["title"].endswith("Sayaka Otoshiro")  # cast stripped
-    assert r["title_ja"].startswith("一ヶ月間") and r["maker"] == "S1 NO.1 STYLE" and r["director"] == "Ichigohara"
+    assert r["title_ja"].startswith("一ヶ月間") and r["maker"] == "S1 No.1 Style" and r["director"] == "Ichigohara"
     assert r["release_date"] == "2021-02-19" and r["runtime"] == 147
     assert r["cover"].endswith("ssis00001pl.jpg")
     assert [(a["name"], a["name_ja"], a["fanza_id"]) for a in r["actresses"]] == [("Tsukasa Aoi", "葵つかさ", "1006229"), ("Sayaka Otoshiro", "乙白さやか", "1060823")]
@@ -131,8 +139,8 @@ def test_r18_lookup(env):
 def test_dmm_backup_when_r18_has_nothing(env):
     STATE["r18_down"] = True
     r = jav.lookup("SSIS-001")
-    assert r["source"] == "dmm" and r["source_name"] == "FANZA" and r["title"] is None and r["title_ja"] == "一ヶ月間の禁欲の果てに"
-    assert r["release_date"] == "2021-02-19" and r["runtime"] == 147 and r["maker"] == "S1 NO.1 STYLE"  # ASCII label when the maker is Japanese
+    assert r["source"] == "dmm" and r["source_name"] == "FANZA" and r["title_ja"] == "一ヶ月間の禁欲の果てに"
+    assert r["release_date"] == "2021-02-19" and r["runtime"] == 147 and r["maker"] == "S1 No.1 Style"  # ASCII label when the maker is Japanese
     assert r["actresses"][0]["fanza_id"] == "1006229"
 
 def test_unknown_code_returns_none(env):
@@ -162,7 +170,7 @@ def test_load_code_is_one_hard_match_pass(env):
     assert f["title"].startswith("SSIS-001 After Abstaining") and f["original_title"].startswith("一ヶ月間")
     assert f["cast_"] == "Tsukasa Aoi, Sayaka Otoshiro" and f["director"] == "Ichigohara" and f["runtime"] == 147
     assert f["poster"].endswith("ssis00001pl.jpg") and f["poster_focus_x"] == 1.0 and f["poster_focus_method"] == "jav cover"
-    assert f["jav_label"] == "S1 NO.1 STYLE" and json.loads(f["jav_genres"])["content_id"] == "ssis00001"
+    assert f["jav_label"] == "S1 No.1 Style" and json.loads(f["jav_genres"])["content_id"] == "ssis00001"
     assert {"Natural Tits", "Cheating", "Narrative", "Threesome"} <= set(f["tags"])
     assert os.path.dirname(f["path"]) == os.path.join(root, "S1 No.1 Style") and os.path.basename(f["path"]).startswith(STD_START)
     assert f["path"].endswith(".mp4") and os.path.exists(f["path"]) and not os.path.exists(p)
@@ -268,3 +276,51 @@ def test_tpdb_matched_scene_with_code_like_name_stays_tpdb(env, monkeypatch):
 def test_javdb_signin_wall_is_reported(env, monkeypatch):
     monkeypatch.setattr(jav, "fetch", lambda url, **k: "<html><head><title> 登入 | JavDB 成人影片數據庫</title></head></html>".encode() if "javdb" in url else fake_fetch(url, **k))
     assert jav.lookup("259LUXU-1000", sources=("javdb",)) is None and "sign-in" in jav.LAST_ERRORS["javdb"]
+
+def test_fanza_fallback_is_english(env, monkeypatch):
+    """Kyle's rule: JAV metadata is always filled in English. With R18.dev down, the FANZA (Japanese-only) record is made
+    English: title translated (Google Translate public endpoint, cached), studio from the seeded English-name table,
+    director/actress romaji, genres English. The Japanese title is kept only as the Original Title."""
+    c, root = env
+    monkeypatch.setattr(jav, "fetch", fake_fetch)
+    STATE["r18_down"] = True
+    try:
+        jav.MEM.clear()
+        con = jav._cache_db()
+        if con is not None: con.execute("DELETE FROM jav_tr"); con.commit()  # earlier tests may have translated this title
+        JCALLS.clear()
+        r = jav.lookup("SSIS-001")
+        assert r["source"] == "dmm"
+        assert r["title"] == "After a month of abstinence" and r["title_ja"] == "一ヶ月間の禁欲の果てに"
+        assert r["maker"] == "S1 No.1 Style" and r["director"] == "Ichigohara"
+        assert [a["name"] for a in r["actresses"]] == ["Tsukasa Aoi"]
+        assert "Beautiful Tits" in r["genres"] and not any(jav.has_jp(g) for g in r["genres"])
+        n_gt = sum(1 for u in JCALLS if "translate.googleapis.com" in u)
+        assert n_gt >= 1
+        r2 = jav.lookup("SSIS-001")  # cached: no new Google request for the same texts
+        assert r2["title"] == r["title"] and sum(1 for u in JCALLS if "translate.googleapis.com" in u) == n_gt
+        fid, p = scene(c, root, "_inbox", "ssis001.mp4")
+        rr = app.app.test_client().post(f"/api/films/{fid}/tpdb", json={"tpdb_id": "SSIS-001"})
+        assert rr.status_code == 200
+        f = film(fid)
+        assert f["title"] == "SSIS-001 After a month of abstinence" and f["original_title"] == "一ヶ月間の禁欲の果てに"
+        assert f["studio"] == "S1 No.1 Style" and not jav.has_jp(f["title"]) and not jav.has_jp(os.path.basename(f["path"]))
+        assert "S1 No.1 Style - 2021-02-19 - Tsukasa Aoi - SSIS-001 After a month of abstinence" in os.path.basename(f["path"])
+    finally:
+        STATE["r18_down"] = False
+
+def test_r18_teaches_english_names_and_offline_romaji(env, monkeypatch):
+    """An R18.dev record stores its English names (by FANZA id and Japanese name); later Japanese-only records use them.
+    With Google unreachable and nothing learned, the kana reading gives romaji."""
+    c, root = env
+    monkeypatch.setattr(jav, "fetch", fake_fetch)
+    jav.lookup("SSIS-001", sources=("r18",))
+    assert jav.name_lookup("maker", [], "エスワン ナンバーワンスタイル") == "S1 No.1 Style"
+    assert jav.name_lookup("actress", ["1006229"]) == "Tsukasa Aoi"
+    def no_google(url, **k):
+        if "translate.googleapis.com" in url: raise http_err(url, 429)
+        return fake_fetch(url, **k)
+    monkeypatch.setattr(jav, "fetch", no_google)
+    jav.MEM.clear()
+    assert jav.english_name("actress", "新人女優", [], kana="しんじんじょゆう", person=True) == "Shinjinjoyuu"
+    assert jav.kana_romaji("みそのわか") == "misonowaka"
