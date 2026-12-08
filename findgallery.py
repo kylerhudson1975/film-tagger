@@ -180,8 +180,11 @@ def title_dates(t):
         except ValueError: pass
     return res
 
-def rank(results, performers, studio_names, release_date=None, prefix_used=False):
-    """Score = performers found + 1 for the studio (or alias / prefix search) + up to 0.5 when a title date is close."""
+def rank(results, performers, studio_names, release_date=None, prefix_used=False, scene_title=None):
+    """Score = performers found + 1 for the studio (or alias / prefix search) + up to 0.5 when a title date is close
+    + 0.5 when the scene's own title is in the thread title (sets are often posted under another performer name)."""
+    stk = key(scene_title) if scene_title else ""
+    if len(stk) < 5: stk = ""  # too short to mean anything
     rd = None
     try: rd = datetime.date.fromisoformat(release_date[:10]) if release_date else None
     except ValueError: pass
@@ -194,12 +197,13 @@ def rank(results, performers, studio_names, release_date=None, prefix_used=False
         for g in groups:  # an alias counts as that performer
             hit = next((n for n in g if db.fold(" ".join(n.split())) in t or key(n) in tk), None)
             if hit: found.append(hit)
-        st = bool(prefix_used) or any(k and k in tk for k in sk)
+        st = bool(prefix_used) or bool(r.get("_prefix")) or any(k and k in tk for k in sk)
+        tf = bool(stk and stk in tk)
         boost = 0.0
         if rd:
             ds = [abs((d - rd).days) for d in title_dates(r["title"])]
             if ds: boost = 0.5 if min(ds) == 0 else 0.3 if min(ds) <= 7 else 0.1 if min(ds) <= 31 else 0.0
-        r.update(score=round(len(found) + (1 if st else 0) + boost, 2), performers_found=len(found), matched=found, studio_found=st, date_boost=boost)
+        r.update(score=round(len(found) + (1 if st else 0) + boost + (0.5 if tf else 0), 2), performers_found=len(found), matched=found, studio_found=st, date_boost=boost, title_found=tf)
     return sorted(results, key=lambda r: -r["score"])
 
 # ---------- URLs ----------
@@ -284,6 +288,10 @@ IMX_PAGE_RE = re.compile(r"^https?://(?:www\.)?(?:imx\.to|img\.yt)/(?:i/|img-)(\
 IMX_REMOVED_RE = re.compile(r"This image has been removed or is missing", re.I)
 IMX_THUMB_RE = re.compile(
     r"(?i)^https?://(?:image\.)?imx\.to/u/t/(\d{4}/\d{2}/\d{2}/)(\w+)(\.[A-Za-z0-9]+)$")
+# 2015-era threads (e.g. Passion-HD): <a href=imx.to/img-<pageid>.html><img src=imx.to/upload/small/YYYY/MM/DD/<fileid>.jpg>.
+# The file id differs from the page id; the full file is image.imx.to/u/i/YYYY/MM/DD/<fileid>.jpg (verified 2026-12).
+IMX_OLD_THUMB_RE = re.compile(
+    r"(?i)^https?://(?:image\.)?imx\.to/upload/small/(\d{4}/\d{2}/\d{2}/)(\w+)(\.[A-Za-z0-9]+)$")
 # many resolved links pointing at one URL = our parser grabbed a shared placeholder / ad, not the set
 DUP_RESOLVE_N = 3
 
@@ -300,6 +308,13 @@ def imx_full_from_thumb(href, thumb_src):
     src = html.unescape(thumb_src or "").strip()
     tm = IMX_THUMB_RE.match(src)
     if not tm or tm.group(2).lower() != token.lower(): return None
+    return f"https://image.imx.to/u/i/{tm.group(1)}{tm.group(2)}{tm.group(3)}"
+
+def imx_old_full_from_thumb(href, thumb_src):
+    """Old-layout imx thumb (imx.to/upload/small/...) next to an imx.to page link -> image.imx.to/u/i/... (None if no match)."""
+    if not IMX_PAGE_RE.match((href or "").strip()): return None
+    tm = IMX_OLD_THUMB_RE.match(html.unescape(thumb_src or "").strip())
+    if not tm: return None
     return f"https://image.imx.to/u/i/{tm.group(1)}{tm.group(2)}{tm.group(3)}"
 
 # Other ViperGirls hosts: only thumb->full rewrites verified by HTTP status, content-type, and size
@@ -363,7 +378,7 @@ def is_direct_image_url(url):
 
 def direct_from_thumb(href, thumb_src):
     """ViperGirls <a href> + thumb src -> direct full-size URL, or None if no verified rewrite applies."""
-    for fn in (imx_full_from_thumb, pixhost_full_from_thumb, imagetwist_full_from_thumb, vipr_full_from_thumb):
+    for fn in (imx_full_from_thumb, imx_old_full_from_thumb, pixhost_full_from_thumb, imagetwist_full_from_thumb, vipr_full_from_thumb):
         u = fn(href, thumb_src)
         if u: return u
     if is_direct_image_url(href):
@@ -415,6 +430,8 @@ def parse_imx_image_url(page):
         r'<img[^>]+class="[^"]*\bcentred\b[^"]*"[^>]*\bsrc="(https?://[^"]+)"',
         r'<img[^>]+\bsrc="(https?://[^"]+)"[^>]*class="[^"]*\b(?:img-full|centred)\b[^"]*"',
         r'<div style="text-align:center;"><a href="(https?://[^"]+)"',
+        # 2026 layout: the page after "Continue" is just <img src="https://image.imx.to/u/i/YYYY/MM/DD/<id>.jpg" ...> (no class)
+        r'<img[^>]+\bsrc="(https?://[^"]*imx\.to/(?:u/i|upload/(?:big|img))/[^"]+)"',
     ):
         m = re.search(pat, page, re.I)
         if not m: continue
@@ -425,6 +442,10 @@ def parse_imx_image_url(page):
         return u
     return None
 
+_DL_LOCK = threading.Lock()
+def _dl_inc(key):
+    with _DL_LOCK: DL[key] = DL.get(key, 0) + 1
+
 def resolve_imx(url):
     """imx.to / img.yt image-page URL -> direct image URL, or None if the host reports it missing/unreadable.
     Other URLs are returned unchanged. Uses the continue form (imgToken when present). Text / headers only.
@@ -432,19 +453,19 @@ def resolve_imx(url):
     m = IMX_PAGE_RE.match((url or "").strip())
     if not m: return url
     page_url = "https://imx.to/i/" + m.group(1)
-    try: page = http(page_url)
+    try: page = http(page_url, timeout=RESOLVE_HTTP_S)
     except Exception: return None
     if IMX_REMOVED_RE.search(page or ""):
-        DL["imx_removed"] = DL.get("imx_removed", 0) + 1; return None
+        _dl_inc("imx_removed"); return None
     direct = parse_imx_image_url(page)
     if direct: return direct
     data = {"imgContinue": "Continue to your image..."}
     tok = re.search(r'name="imgToken"\s+value="([^"]+)"', page or "")
     if tok: data["imgToken"] = tok.group(1)
-    try: page2 = http(page_url, data=data)
+    try: page2 = http(page_url, data=data, timeout=RESOLVE_HTTP_S)
     except Exception: return None
     if IMX_REMOVED_RE.search(page2 or ""):
-        DL["imx_removed"] = DL.get("imx_removed", 0) + 1; return None
+        _dl_inc("imx_removed"); return None
     return parse_imx_image_url(page2)
 
 def resolve_failure(urls):
@@ -461,26 +482,142 @@ def resolve_failure(urls):
         return format_msg(urllib.parse.urlsplit(url).hostname or "the image host")
     return None
 
-def resolve_links(urls):
-    """Turn host-page URLs into direct file URLs. imx.to links already rewritten from VG thumbs are left alone;
-    remaining imx.to/i/ pages go through resolve_imx. Keeps positions ('' = missing). Updates DL['last_msg']."""
+RESOLVE_WORKERS = 6        # links resolved at the same time
+RESOLVE_HTTP_S = 10        # one page request while resolving gives up after this
+RESOLVE_LINK_S = 35        # one link (all its requests) is abandoned after this and reported as skipped
+RESOLVE_BUDGET_S = 240     # resolving stops starting new links after this; the rest are skipped and reported
+
+GENERIC_SKIP_RE = re.compile(r"(?i)(logo|banner|icon|sprite|avatar|favicon|button|/ads?/|spacer|pixel|blank|loading|emoji|smil)")
+OG_IMAGE_RES = (
+    re.compile(r'(?is)<meta[^>]+(?:property|name)=["\'](?:og:image(?::url|:secure_url)?|twitter:image(?::src)?)["\'][^>]*?content=["\']([^"\']+)'),
+    re.compile(r'(?is)<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image(?::url|:secure_url)?|twitter:image(?::src)?)["\']'),
+    re.compile(r'(?is)<link[^>]+rel=["\']image_src["\'][^>]*?href=["\']([^"\']+)'),
+)
+
+def head_info(url, timeout=RESOLVE_HTTP_S):
+    """(content-type, content-length) of a URL by HEAD (falling back to a ranged GET); (\'\', 0) when unknown."""
+    for method in ("HEAD", "GET"):
+        try:
+            req = urllib.request.Request(url, method=method, headers={"User-Agent": UA, "Range": "bytes=0-0"} if method == "GET" else {"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                n = r.headers.get("Content-Length") or "0"
+                cr = r.headers.get("Content-Range") or ""
+                if "/" in cr and cr.rsplit("/", 1)[-1].isdigit(): n = cr.rsplit("/", 1)[-1]
+                return ct, int(n) if str(n).isdigit() else 0
+        except Exception: continue
+    return "", 0
+
+def generic_image_candidates(page, base):
+    """Image URLs on an unknown host's view page, best guess first: og:image / twitter:image / image_src, then the
+    <img> tags (largest declared size first; logos, banners and icons dropped). Absolute URLs, no duplicates."""
     out = []
-    total = len(urls or [])
-    for i, u in enumerate(urls or [], 1):
-        if cancelled(): break
-        if total and (i == 1 or i == total or i % 5 == 0):
-            DL["last_msg"] = f"Resolving image host links ({i}/{total})"
-        if not u:
-            out.append("")
-            continue
-        if IMX_PAGE_RE.match(u):
-            try: out.append(resolve_imx(u) or "")
-            except Exception: out.append("")
-        else:
-            out.append(u)
+    def add(u):
+        u = html.unescape((u or "").strip())
+        if not u or u.startswith("data:"): return
+        u = urllib.parse.urljoin(base, u)
+        if u.startswith(("http://", "https://")) and u not in out: out.append(u)
+    for rx in OG_IMAGE_RES:
+        for m in rx.finditer(page or ""): add(m.group(1))
+    imgs = []
+    for m in re.finditer(r"(?is)<img\b[^>]*>", page or ""):
+        tag = m.group(0)
+        sm = re.search(r'\bsrc=["\']([^"\']+)', tag)
+        if not sm or GENERIC_SKIP_RE.search(sm.group(1)): continue
+        w = re.search(r'\bwidth=["\']?(\d+)', tag); h = re.search(r'\bheight=["\']?(\d+)', tag)
+        area = int(w.group(1)) * int(h.group(1)) if w and h else 0
+        imgs.append((-area, len(imgs), sm.group(1)))
+    for _a, _i, u in sorted(imgs): add(u)
     return out
 
-# ---------- download (gallery-dl as a separate process) ----------
+def resolve_generic(url):
+    """Unknown image host: follow the link and take the picture it shows. A direct image answers as itself; otherwise
+    og:image (or the largest <img>) from the page, choosing by real size (HEAD) among at most 6 candidates and
+    refusing anything under 20 KB (thumbnails, ads). None when nothing usable is found. Never raises past the caller's guard."""
+    ct, n = head_info(url)
+    if ct.startswith("image/"): return url
+    page = http(url, timeout=RESOLVE_HTTP_S)
+    if IMX_REMOVED_RE.search(page or "") or re.search(r"(?i)(image|file|picture)[^<]{0,40}(not found|has been removed|was deleted|no longer exists)", page or ""):
+        _dl_inc("generic_removed"); return None
+    cands = generic_image_candidates(page, url)[:6]
+    best, best_n = None, 0
+    for u in cands:
+        ct, n = head_info(u)
+        if ct and not ct.startswith("image/"): continue
+        if n > best_n: best, best_n = u, n
+        if n >= 200 * 1024: break  # a real photo; no need to look further
+    if best and best_n >= 20 * 1024: return best
+    return None
+
+def known_to_gallery_dl(url):
+    """True when gallery-dl has an extractor for this URL (host pages it can read itself). None if it can't be asked."""
+    try:
+        from gallery_dl import extractor
+        return extractor.find(url) is not None
+    except Exception: return None
+
+def needs_generic(url):
+    """True for a link we cannot rewrite and gallery-dl would not accept (an image host we don't know)."""
+    u = (url or "").strip()
+    if not u or IMX_PAGE_RE.match(u) or is_html_view_page(u) or is_direct_image_url(u): return False
+    return known_to_gallery_dl(u) is False
+
+def _resolve_one(u):
+    """One link -> direct URL, or '' (unreadable / removed / host silent). Never raises."""
+    try:
+        if IMX_PAGE_RE.match(u): return resolve_imx(u) or ""
+        if needs_generic(u): return resolve_generic(u) or ""
+        return u
+    except Exception as e:
+        log.warning("Find Gallery: could not resolve %s: %s", u, type(e).__name__)
+        return ""
+
+def resolve_links(urls, workers=RESOLVE_WORKERS, per_link_s=RESOLVE_LINK_S, budget_s=RESOLVE_BUDGET_S):
+    """Turn host-page URLs into direct file URLs, several at a time. Direct / already-rewritten links are kept as they
+    are (no request). imx.to pages go through resolve_imx, unknown hosts through resolve_generic. Keeps positions
+    ('' = skipped: removed, unreadable, or the host did not answer within per_link_s / budget_s). A link that fails
+    never stops the others. Progress is DL['last_msg'] ('Resolving image host links (n/N)') and DL['resolve'] = dict(
+    network, done, ok, skipped, timeouts)."""
+    urls = list(urls or []); out = [""] * len(urls)
+    todo = []
+    for i, u in enumerate(urls):
+        if not u: continue
+        if IMX_PAGE_RE.match(u) or needs_generic(u): todo.append(i)
+        else: out[i] = u
+    st = dict(network=len(todo), done=0, ok=0, skipped=0, timeouts=0)
+    DL["resolve"] = st
+    if not todo: return out
+    def progress():
+        DL["last_msg"] = f"Resolving image host links ({st['done']}/{st['network']})"
+    progress()
+    running, nxt, t0 = {}, 0, time.time()
+    def finish(i, r, timed_out=False):
+        running.pop(i, None); st["done"] += 1
+        if r: out[i] = r; st["ok"] += 1
+        else:
+            st["skipped"] += 1
+            if timed_out: st["timeouts"] += 1
+        progress()
+    while nxt < len(todo) or running:
+        if cancelled(): break
+        now = time.time()
+        for i, (t, ts, box) in list(running.items()):
+            if "r" in box: finish(i, box["r"])
+            elif not t.is_alive(): finish(i, "")
+            elif now - ts > per_link_s: finish(i, "", True)  # abandoned: its thread is a daemon and ends on its own timeout
+        while nxt < len(todo) and len(running) < workers and now - t0 < budget_s:
+            i = todo[nxt]; nxt += 1; box = {}
+            t = threading.Thread(target=lambda i=i, box=box: box.update(r=_resolve_one(urls[i])), daemon=True); t.start()
+            running[i] = (t, time.time(), box)
+        if nxt < len(todo) and now - t0 >= budget_s and not running:
+            while nxt < len(todo):  # out of time: skip the rest, and say so
+                st["done"] += 1; st["skipped"] += 1; st["timeouts"] += 1; nxt += 1
+            progress(); break
+        CANCEL.wait(0.05)
+    log.info("Find Gallery: resolved %d of %d host links (%d skipped, %d timed out)", st["ok"], st["network"], st["skipped"], st["timeouts"])
+    return out
+
+
 DL = {"running": False}
 CANCEL = threading.Event()  # set by cancel(); every wait in a download wakes up on it
 
@@ -772,7 +909,7 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
     popen = popen or subprocess.Popen; log = None; log_path = ""; p = None
     os.makedirs(dest, exist_ok=True)
     if fresh: prepare()
-    DL.update(running=True, url=url, dest=dest, files=count_files(dest), error=None, cancel=cancelled(), started_at=time.time(), removed=0, rc=None, dead=set(), passes=0, failed=0, expected=None, partial_removed=0, cancelled=False)
+    DL.update(running=True, url=url, dest=dest, files=count_files(dest), error=None, cancel=cancelled(), started_at=time.time(), removed=0, rc=None, dead=set(), passes=0, failed=0, expected=None, partial_removed=0, cancelled=False, resolve=None, skipped=0)
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         # gallery-dl's messages go to a log file, never a pipe: an unread pipe fills up (~4 KB on Windows) and
@@ -787,14 +924,20 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
         DL["last_msg"] = "Reading image links from the thread"; DL["imx_removed"] = 0
         main, alt = _unless_cancelled(lambda: set_links(url), ([], [])) if url.startswith(BASE) else ([], [])
         # Rewrite any remaining imx.to/i/ host pages (thumbs already became image.imx.to/u/i/ in parse_posts)
+        main_in = list(main)  # the links as read from the thread (before resolving), for messages
         if main and not cancelled():
-            need = sum(1 for u in main if IMX_PAGE_RE.match(u or ""))
+            need = sum(1 for u in main if u and (IMX_PAGE_RE.match(u) or needs_generic(u)))
             if need:
                 DL["last_msg"] = f"Resolving image host links (0/{need})"
             main = _unless_cancelled(lambda: resolve_links(main), main) or main
             if alt and not cancelled():
                 alt = _unless_cancelled(lambda: resolve_links(alt), alt) or alt
+            rs = DL.get("resolve") or {}
+            DL["skipped"] = rs.get("skipped", 0)
             fail = resolve_failure(main)
+            if fail and rs.get("network") and rs.get("timeouts", 0) * 2 >= rs["network"]:  # the host went silent, not a format change
+                fail = (f"{cf_host_name(urllib.parse.urlsplit(next((u for u in main_in if u), '')).hostname)} did not answer in time "
+                        f"({rs['timeouts']} of {rs['network']} links timed out). Try again later.")
             if fail:
                 DL["error"] = fail; main, alt = [], []; tries = []
             elif main and not any(main):
@@ -954,6 +1097,8 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
             # many NotFound after we already resolved to direct URLs / host said removed)
             if "page format" in err and "Cloudflare" not in err:
                 pass
+            elif "did not answer in time" in err:
+                pass  # the resolve step's own message: the host went silent
             elif "blocking automated downloads (Cloudflare)" in err:
                 pass  # already the user-facing Cloudflare message (e.g. turbo HTML pages never sent to gallery-dl)
             elif "Cloudflare" in err or cf_hosts_in_log(log_path) or cf_count(log_path):
@@ -962,6 +1107,9 @@ def run_download(url, dest, on_done=None, popen=None, timeout=DL_TIMEOUT_S, fres
                 DL["error"] = MISSING_MSG
             else:
                 DL["error"] = "No images were downloaded" + (f" ({err})" if err else "") + ". Try another result."
+        if DL["files"] and not DL.get("cancelled") and main:
+            sk = DL.get("skipped") or 0
+            DL["last_msg"] = f"Saved {DL['files']} of {len(main)} photos" + (f" ({sk} links skipped while resolving)" if sk else "")
         if DL["files"] == 0:
             try: os.rmdir(dest)
             except OSError: pass

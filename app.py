@@ -6120,6 +6120,10 @@ def findgallery_search(fid):
     alias_map, alias_src = {}, {}
     for one in perfs[:3]:
         alias_map[one], alias_src[one] = fg_aliases(c, one) if not q else ([], None)
+        try:  # real names first: an alias that is its own person in the library ('Aspen Reign') beats typo variants ('Aspen Rain')
+            known = {r[0] for r in c.execute("SELECT name_norm FROM people")}
+            alias_map[one] = sorted(alias_map[one], key=lambda a: db.fold(" ".join(a.split())) not in known)
+        except Exception: pass
     # planned steps (at most fgmod.MAX_STEPS forum searches): each (query, prefix); stop at the first with results
     if q:
         steps = [(q, prefix if d.get("prefix", True) else None)]
@@ -6129,8 +6133,8 @@ def findgallery_search(fid):
         # one performer at a time (first billed first), then their aliases. Last step: performers + studio, no prefix.
         # Every step stays in Adult Photo Sets (+ subforums); there is no all-forums search.
         head = [(one, prefix) for one in perfs[:2]] if prefix else []
-        lead_al = [(a, prefix) for a in alias_map[perfs[0]]] if prefix else []
-        co_al = [(a, prefix) for one in perfs[1:2] for a in alias_map[one]] if prefix else []
+        lead_al = [(a, prefix, False, "alias") for a in alias_map[perfs[0]]] if prefix else []
+        co_al = [(a, prefix, False, "alias") for one in perfs[1:2] for a in alias_map[one]] if prefix else []
         # Site prefixes (StepSiblings) often miss threads posted under a network prefix (TeamSkeet). After prefix
         # steps fail, retry the same performers with no prefix. Leave the studio name out: vBulletin ANDs every
         # keyword, and the thread title usually has the network name, not the site.
@@ -6142,7 +6146,7 @@ def findgallery_search(fid):
             for n in [perfs[0]] + alias_map[perfs[0]]:
                 w = n.split()[-1] if len(n.split()) > 1 else ""
                 if len(w) >= 3 and db.fold(w) not in {db.fold(x) for x in lasts}: lasts.append(w)
-        last = [(w, prefix, False, "last") for w in lasts]
+        last = [(w, prefix, False, "last") for w in lasts[:2]]  # at most 2: they used to take every spare step and starve the alias steps
         alt = [(one, alt_prefix) for one in perfs[:1]] if alt_prefix else []  # the old prefix, after the learned one
         # aliases keep priority over the no-prefix fallback (room is computed without noprefix first)
         room = fgmod.MAX_STEPS - len(head) - len(alt) - len(plain) - len(last)
@@ -6155,18 +6159,31 @@ def findgallery_search(fid):
     steps = [tuple(x) + (False, "")[len(x) - 2:] for x in steps]
     steps = list(dict.fromkeys(steps))[:fgmod.MAX_STEPS]
     res, pref_used, t0, last_name = [], False, time.time(), False
+    skip_to_alias = False
+    merged = {}  # thread_id -> result, over every step (a later step adds threads, never drops them)
     fgmod.SEARCH.update(started=t0, n=len(steps), step="")
     fgmod.SEARCH_CANCEL.clear()
     try:
         for k, (sq, sp, wide, kind) in enumerate(steps):
             if fgmod.search_cancelled(): raise fgmod.SearchCancelled()
+            if skip_to_alias and kind != "alias": continue  # something was found but not confirmed: only the alias steps are left to run
             if k and time.time() - t0 > fgmod.SEARCH_BUDGET_S:
                 tried.append(dict(query=sq, prefix=sp, n=0, skipped="time limit")); break
             fgmod.SEARCH["step"] = f"Step {k + 1} of {len(steps)}: “{sq}”" + (f" with prefix {sp}" if sp else "") + (" in all forums" if wide else "")
-            res, cached = fgmod.search(sq, sp, block=k > 0, all_forums=wide)
-            tried.append(dict(query=sq, prefix=sp, n=len(res), cached=cached, all_forums=wide, last_name=kind == "last")); pref_used = bool(sp)
-            last_name = kind == "last"
-            if res: break
+            got, cached = fgmod.search(sq, sp, block=k > 0, all_forums=wide)
+            tried.append(dict(query=sq, prefix=sp, n=len(got), cached=cached, all_forums=wide, last_name=kind == "last")); pref_used = bool(sp)
+            for r in got:
+                if r["thread_id"] not in merged: merged[r["thread_id"]] = dict(r, _prefix=bool(sp), _last=kind == "last")
+            if not got: continue
+            # Stop at the first step with results ONLY when one of them is this very scene: the title carries the
+            # release date (+- a week) or the scene's title. Otherwise (e.g. 'Adria Rae' lists her other sets while the
+            # thread was posted as 'Aspen Reign - Shameless Teen') the alias steps still run, then it stops.
+            if q: break
+            top = fgmod.rank([dict(r) for r in merged.values()], [[p_] + alias_map.get(p_, []) for p_ in perfs], studios, f["release_date"], False, f["title"])
+            if top and (top[0].get("date_boost", 0) >= 0.3 or top[0].get("title_found")): break
+            if not any(x[3] == "alias" for x in steps[k + 1:]): break  # no alias left to try: show what was found
+            skip_to_alias = True
+        res = list(merged.values()); last_name = bool(res) and all(r["_last"] for r in res)
     except fgmod.SearchCancelled:
         return jsonify(error="Search cancelled", cancelled=True, default_query=default_q, tried=tried), 499
     except fgmod.Busy as b:
@@ -6177,9 +6194,11 @@ def findgallery_search(fid):
     finally:
         fgmod.SEARCH.update(step="", started=0.0)
     names = [[p] + (alias_map.get(p) or fg_aliases(c, p)[0]) for p in perfs]
-    res = fgmod.rank([dict(r) for r in res], names, studios, f["release_date"], pref_used)
-    if last_name:  # found only by a last name: labelled, and ranked below any full-name match
-        for r in res: r.update(last_name_match=True, score=round(r["score"] - 1, 2))
+    res = fgmod.rank([dict(r) for r in res], names, studios, f["release_date"], False, f["title"])
+    for r in res:  # found only by a last name: labelled, and ranked below any full-name match
+        if r.pop("_last", False): r.update(last_name_match=True, score=round(r["score"] - 1, 2))
+        r.pop("_prefix", None)
+    res.sort(key=lambda r: -r["score"])
     learned = dict(studio=rule["studio"], prefix=rule.get("prefix"), prefix_label=rule.get("prefix_label"),
                    names_in_title=rule.get("names_in_title"), notes=rule.get("notes")) if rule else None
     return jsonify(default_query=default_q, prefix=prefix, tried=tried, results=res[:60], learned=learned,

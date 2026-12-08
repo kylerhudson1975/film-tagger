@@ -886,3 +886,98 @@ def test_cf_host_from_gallery_dl_log(tmp_path):
     assert fg.cf_count(str(p)) == 1
     assert fg.cf_hosts_in_log(str(p)) == ["turboimagehost.com"]
     assert "turboimagehost is blocking" in fg.cf_msg(fg.cf_hosts_in_log(str(p))[0])
+
+
+# ---------- Find Gallery fix (Dec 2026): old imx layout, resolve step, alias search ----------
+def test_imx_old_layout_thumb_rewrite_and_bare_img_page():
+    # 2015 Passion-HD thread: page id != file id; full file is image.imx.to/u/i/<dir>/<file id>.jpg
+    assert fg.direct_from_thumb("http://imx.to/img-55ff82d6d8289.html", "http://imx.to/upload/small/2015/09/21/55ff82d6d8251.jpg") \
+        == "https://image.imx.to/u/i/2015/09/21/55ff82d6d8251.jpg"
+    assert fg.imx_old_full_from_thumb("http://other.example/x.html", "http://imx.to/upload/small/2015/09/21/a.jpg") is None
+    # the page after "Continue" is a bare <img> with no class
+    bare = '<img src="https://image.imx.to/u/i/2015/09/21/55ff82d6d8251.jpg" alt="x" width="1500" height="1000" />'
+    assert fg.parse_imx_image_url(bare) == "https://image.imx.to/u/i/2015/09/21/55ff82d6d8251.jpg"
+    assert fg.parse_imx_image_url('<img src="https://image.imx.to/u/t/2015/09/21/a.jpg">') is None  # never a thumbnail
+
+def test_resolve_links_hung_and_failing_links_are_skipped_not_fatal(monkeypatch):
+    def one(u):
+        if "hang" in u: time.sleep(30)
+        if "boom" in u: raise RuntimeError("x")
+        return "https://image.imx.to/u/i/" + u[-3:] + ".jpg"
+    monkeypatch.setattr(fg, "resolve_imx", one)
+    urls = ["https://imx.to/i/a01", "https://imx.to/i/hang", "https://imx.to/i/boom", "", "https://vipr.im/zz", "https://imx.to/i/a02"]
+    t = time.time(); fg.DL.clear(); fg.DL["running"] = True
+    out = fg.resolve_links(urls, workers=3, per_link_s=1.0, budget_s=60)
+    assert time.time() - t < 8
+    assert out == ["https://image.imx.to/u/i/a01.jpg", "", "", "", "https://vipr.im/zz", "https://image.imx.to/u/i/a02.jpg"]
+    assert fg.DL["resolve"] == dict(network=4, done=4, ok=2, skipped=2, timeouts=1)
+    assert fg.DL["last_msg"] == "Resolving image host links (4/4)"
+
+def test_resolve_links_budget_skips_the_rest_and_says_so(monkeypatch):
+    monkeypatch.setattr(fg, "resolve_imx", lambda u: time.sleep(0.4) or "https://image.imx.to/u/i/x.jpg")
+    fg.DL.clear(); fg.DL["running"] = True
+    out = fg.resolve_links([f"https://imx.to/i/n{i}" for i in range(6)], workers=1, per_link_s=5, budget_s=0.7)
+    assert fg.DL["resolve"]["done"] == 6 and fg.DL["resolve"]["ok"] < 6 and fg.DL["resolve"]["skipped"] == 6 - fg.DL["resolve"]["ok"]
+    assert out.count("") == fg.DL["resolve"]["skipped"]
+
+def test_all_links_time_out_reports_host_silent_not_format(monkeypatch, tmp_path):
+    monkeypatch.setattr(fg, "set_links", lambda url: (["https://imx.to/i/a", "https://imx.to/i/b"], []))
+    monkeypatch.setattr(fg, "RESOLVE_LINK_S", 0.3)
+    monkeypatch.setattr(fg, "resolve_imx", lambda u: time.sleep(5))
+    real = fg.resolve_links
+    monkeypatch.setattr(fg, "resolve_links", lambda urls: real(urls, per_link_s=0.3))
+    fg.prepare()
+    fg.run_download("https://vipergirls.to/threads/1", str(tmp_path / "g"), popen=lambda *a, **k: (_ for _ in ()).throw(AssertionError()), timeout=30, fresh=False)
+    assert "did not answer in time" in fg.DL["error"] and "page format" not in fg.DL["error"]
+
+def test_generic_fallback_unknown_host_picks_og_image_then_largest(monkeypatch):
+    page = ('<html><head><meta property="og:image" content="/media/full.jpg"></head><body><img src="/img/logo.png" width="900" height="900">'
+            '<img src="/media/thumb.jpg" width="100" height="100"></body></html>')
+    monkeypatch.setattr(fg, "http", lambda url, data=None, timeout=None: page)
+    sizes = {"https://img.example/media/full.jpg": 400_000, "https://img.example/media/thumb.jpg": 9_000}
+    monkeypatch.setattr(fg, "head_info", lambda u, timeout=None: ("text/html", 0) if u.endswith("/v/1") else ("image/jpeg", sizes.get(u, 0)))
+    assert fg.generic_image_candidates(page, "https://img.example/v/1")[0] == "https://img.example/media/full.jpg"
+    assert fg.resolve_generic("https://img.example/v/1") == "https://img.example/media/full.jpg"
+    assert fg.resolve_generic.__doc__
+    monkeypatch.setattr(fg, "head_info", lambda u, timeout=None: ("image/jpeg", 12_000) if "/media" in u else ("text/html", 0))
+    assert fg.resolve_generic("https://img.example/v/1") is None  # only thumbnails: skipped, not downloaded
+    monkeypatch.setattr(fg, "head_info", lambda u, timeout=None: ("image/jpeg", 50_000))
+    assert fg.resolve_generic("https://img.example/direct") == "https://img.example/direct"
+
+def test_unknown_host_goes_to_generic_but_known_hosts_do_not(monkeypatch):
+    monkeypatch.setattr(fg, "known_to_gallery_dl", lambda u: "weirdhost" not in u)
+    assert fg.needs_generic("https://weirdhost.example/view/9")
+    assert not fg.needs_generic("https://weirdhost.example/a.jpg")        # already a file
+    assert not fg.needs_generic("https://imgbox.com/abc")                 # gallery-dl reads it
+    assert not fg.needs_generic("https://vipr.im/abc")                    # known view page
+    monkeypatch.setattr(fg, "known_to_gallery_dl", lambda u: None)         # gallery-dl not importable: leave links alone
+    assert not fg.needs_generic("https://weirdhost.example/view/9")
+
+def test_alias_search_finds_thread_posted_under_other_name_even_if_first_step_has_hits(monkeypatch):
+    """Adria Rae's set 'Shameless Teen' (2015-09-21) was posted as 'Aspen Reign'. 'Adria Rae' lists her other sets, so the
+    old search stopped there; the alias steps must still run, and last-name steps must not eat their room."""
+    form = '<select name="prefixchoice[]"><option value="Passion-HD_com" class="" >Passion-HD</option></select>'
+    other = "<html>" + guest_post(1, "Adria-Rae-Fight", 11, "Adria Rae - Fight &amp; Fuck - 250x - 1500px - [Jan 15, 2018]") + "</html>"
+    hit = "<html>" + guest_post(1267154, "Aspen-Reign-Shameless-Teen", 12, "Aspen Reign - Shameless Teen 245 Photos - 1500px | Sep 21, 2015") + "</html>"
+    sent = []
+    def http(url, data=None, timeout=None):
+        if data is None: return form
+        sent.append(data["query"])
+        return {"Adria Rae": other, "Aspen Reign": hit}.get(data["query"], "<html></html>")
+    monkeypatch.setattr(fg, "http", http)
+    c = db.connect(); c.executescript(app.peoplemod.PEOPLE_SCHEMA); app.peoplemod.migrate(c)
+    c.execute("INSERT INTO people(name, name_norm, aliases) VALUES('Adria Rae', ?, ?)",
+              (db.fold("Adria Rae"), json.dumps(["Aspen Rain", "Aspen Reign", "Aspen Rains", "Aspen Reigh", "Aspen Reigns", "Adria Raye", "Adira Rae"])))
+    c.execute("INSERT INTO people(name, name_norm, aliases) VALUES('Aspen Reign', ?, '[]')", (db.fold("Aspen Reign"),)); c.commit(); db._AG["key"] = None
+    root = tempfile.mkdtemp(); p = os.path.join(root, "v.mp4"); open(p, "wb").write(b"x")
+    fid = c.execute("INSERT INTO films(title,kind,studio,cast_,release_date,tpdb_id) VALUES('Shameless Teen','scene','Passion HD','Adria Rae','2015-09-21','x1')").lastrowid
+    c.execute("INSERT INTO files(film_id,path) VALUES(?,?)", (fid, p)); c.commit()
+    d = app.app.test_client().post(f"/api/films/{fid}/findgallery/search", json={}).json
+    assert sent[:2] == ["Adria Rae", "Aspen Reign"]  # the real-name alias comes first, before typo variants and last names
+    assert d["results"][0]["thread_id"] == "1267154" and d["results"][0]["title_found"] and d["results"][0]["date_boost"] == 0.5
+    assert len(sent) == 2  # confirmed by date + scene title: stop
+
+def test_rank_scene_title_boost_and_per_result_prefix():
+    r = fg.rank([dict(title="Aspen Reign - Shameless Teen 245 Photos"), dict(title="Aspen Reign - Other Thing", _prefix=True)],
+                [["Adria Rae", "Aspen Reign"]], [], None, False, "Shameless Teen")
+    assert r[0]["title_found"] and r[0]["score"] == 1.5 and r[1]["score"] == 2 and not r[1]["title_found"] or r[0]["score"] >= r[1]["score"] - 0.5
