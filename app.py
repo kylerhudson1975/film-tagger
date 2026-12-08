@@ -6070,8 +6070,7 @@ def scene_gallery(c, fid):
     n = len(gallerymod.images(folder)) if folder else 0
     r = c.execute("SELECT gallery_path, gallery_count FROM films WHERE id=?", (fid,)).fetchone()
     if r and (r[0] != folder or (r[1] or 0) != n):
-        # a gallery was added, removed or changed: count it as an edit so the scene rises in the 'Last edited' sort
-        c.execute("UPDATE films SET gallery_path=?, gallery_count=?, updated_at=? WHERE id=?", (folder, n or None, time.time(), fid)); c.commit()
+        c.execute("UPDATE films SET gallery_path=?, gallery_count=? WHERE id=?", (folder, n or None, fid)); c.commit()
     return kind, folder
 
 def refresh_galleries(c=None):
@@ -6401,7 +6400,9 @@ def findgallery_download(fid):
     existing = len(gallerymod.images(cur)) if cur else 0
     if existing and not d.get("overwrite"):
         return jsonify(error=f"This scene already has a gallery with {existing} photos", confirm=True, existing=existing, learned=learned), 409
-    def done(): scene_gallery(C(), fid)
+    def done():
+        c2 = C(); scene_gallery(c2, fid)
+        c2.execute("UPDATE films SET updated_at=? WHERE id=?", (time.time(), fid)); c2.commit()  # a downloaded gallery is an edit: rises in 'Last edited'
     fgmod.prepare(); fgmod.DL.update(running=True, film_id=fid, files=0, error=None)
     threading.Thread(target=fgmod.run_download, args=(url, dest, done), kwargs=dict(fresh=False), daemon=True).start()
     return jsonify(ok=True, url=url, dest=os.path.basename(dest), learned=learned)
@@ -6476,7 +6477,10 @@ def make_stills(fid):
     if existing and mode == "replace":
         try: backup, _ = stillsmod.backup_existing(dest, gallerymod.IMG_EXT)
         except OSError as e: return jsonify(error="Could not move the old stills aside: " + str(e)), 500
-    def done(): GAL_CACHE.pop(fid, None); scene_gallery(C(), fid)
+    def done():
+        GAL_CACHE.pop(fid, None); c2 = C(); scene_gallery(c2, fid)
+        c2.execute("UPDATE films SET updated_at=? WHERE id=?", (time.time(), fid)); c2.commit()  # new stills are an edit: rises in 'Last edited'
+
     stillsmod.start(fid, path, dest, done, count, stillsmod.next_number(dest))
     return jsonify(ok=True, dest=os.path.basename(dest), count=count, backup=backup)
 
