@@ -14,6 +14,7 @@ import imdbyears as imdbmod
 import imdbload
 import iafdload
 import afdbload
+import artexport
 
 APP_VERSION = "1.5.0"  # keep in sync with installer/FilmTagger.nsi APPVER
 REPO = "kylerhudson1975/film-tagger"
@@ -144,6 +145,7 @@ def build_query(q):
     w = q.get("watched")
     if w in ("1", "0", 1, 0): where.append("COALESCE(f.watched,0)=?"); args.append(int(w))
     if q.get("missing") in ("1", 1): where.append("f.missing=1")
+    if q.get("fav") in ("1", 1): where.append("COALESCE(f.favorite,0)=1")  # the toolbar's ♥ Favorites toggle
     if q.get("pending") in ("1", 1): where.append("f.id IN (SELECT film_id FROM film_tags WHERE status='pending')")
     if q.get("queued") in ("1", 1): where.append("f.id IN (SELECT film_id FROM smart_queue)")
     if q.get("aznude_queued") in ("1", 1): where.append("f.id IN (SELECT film_id FROM aznude_queue)")
@@ -490,6 +492,19 @@ def _art_export(c, fid):
         return artexport.export_poster(c, fid, os.path.join(POSTERS_DIR, os.path.basename(v)))
     except Exception as e:
         return [dict(status=f"error: {type(e).__name__}")]
+
+@app.post("/api/films/<int:fid>/favorite")
+def film_favorite(fid):
+    """{favorite: true|false}; no body = toggle. A personal marker, not a metadata edit: only the favorite columns change
+    (never updated_at, so 'Last edited' order and hand-edit locks are untouched)."""
+    c = C(); row = c.execute("SELECT id, COALESCE(favorite,0) AS favorite FROM films WHERE id=?", (fid,)).fetchone()
+    if not row: return jsonify(error="not found"), 404
+    v = (request.get_json(silent=True) or {}).get("favorite")
+    fav = (not row["favorite"]) if v is None else (v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on"))
+    if bool(row["favorite"]) != fav:
+        c.execute("UPDATE films SET favorite=?, favorite_at=? WHERE id=?", (1 if fav else 0, time.time() if fav else None, fid)); c.commit()
+        DASH.clear()  # dashboard Favorites counts
+    return jsonify(ok=True, id=fid, favorite=fav)
 
 @app.post("/api/films/<int:fid>/artwork/export")
 def art_export_film(fid):
@@ -1399,6 +1414,7 @@ def merge_films():
         cp = c.execute("SELECT custom_poster FROM films WHERE id=?", (o,)).fetchone()
         if cp and cp[0] and not (c.execute("SELECT custom_poster FROM films WHERE id=?", (keep,)).fetchone() or [None])[0]:
             _set_custom_poster(c, keep, cp[0])  # the kept item takes over an uploaded poster instead of losing it
+        c.execute("UPDATE films SET favorite=1, favorite_at=COALESCE(favorite_at, ?) WHERE id=? AND (SELECT COALESCE(favorite,0) FROM films WHERE id=?)=1", (time.time(), keep, o))  # a hearted duplicate keeps its heart
         c.execute("UPDATE files SET film_id=? WHERE film_id=?", (keep, o))
         c.execute("INSERT OR IGNORE INTO film_tags SELECT ?,tag_id,source,status,added_at FROM film_tags WHERE film_id=?", (keep, o))
         c.execute("DELETE FROM films WHERE id=?", (o,))
@@ -4855,8 +4871,8 @@ def plan_scene_rename(c, fid):
         if new == old and not gal: continue
         st, dd = os.path.splitext(os.path.basename(old))[0], os.path.dirname(old)
         side = [(os.path.join(dd, y), os.path.splitext(new)[0] + y[len(st):]) for y in os.listdir(dd)
-                if y.lower().startswith(st.lower() + ".") and os.path.normcase(os.path.join(dd, y)) != os.path.normcase(old)
-                and not os.path.isdir(os.path.join(dd, y))]
+                if (y.lower().startswith(st.lower() + ".") or artexport.poster_name_match(y, st)) and os.path.normcase(os.path.join(dd, y)) != os.path.normcase(old)
+                and not os.path.isdir(os.path.join(dd, y))]  # '<stem>-poster.jpg' (per-film poster) travels with the video
         if new == old: side = []
         out.append(dict(file_id=x["id"], old=old, new=new, root=root, sidecars=side, gallery=gal))
     return out, None
@@ -4879,7 +4895,7 @@ def do_scene_moves(c, moves):
         for a, b in pairs:
             if os.path.isdir(a):
                 import shutil; shutil.move(a, b)
-            else: os.rename(a, b)
+            else: os.rename(a, b); artexport.carry_key(c, a, b)  # a renamed '<stem>-poster.jpg' stays recognised as ours
         if g: c.execute("UPDATE films SET gallery_path=? WHERE id=(SELECT film_id FROM files WHERE id=?)", (g[1], m["file_id"]))
         c.execute("UPDATE files SET path=?, missing=0 WHERE id=?", (new, m["file_id"]))
         c.execute("UPDATE OR IGNORE sub_probe SET path=? WHERE path=?", (new, old))
@@ -4960,7 +4976,7 @@ def plan_to_classic(c, fid, title, year):
     except OSError as e: return None, f"File is in use or locked: {e}"
     st, dd = os.path.splitext(os.path.basename(old))[0], os.path.dirname(old)
     side = [(os.path.join(dd, y), os.path.join(folder, std + y[len(st):])) for y in os.listdir(dd)
-            if y.lower().startswith(st.lower() + ".") and os.path.normcase(os.path.join(dd, y)) != os.path.normcase(old)
+            if (y.lower().startswith(st.lower() + ".") or artexport.poster_name_match(y, st)) and os.path.normcase(os.path.join(dd, y)) != os.path.normcase(old)
             and os.path.isfile(os.path.join(dd, y))]
     _, gd = gallerymod.find(old, db.VIDEO_EXT)
     return dict(file_id=rows[0]["id"], old=old, new=new, folder=folder, sidecars=side, gallery=(gd, gallerymod.canonical_dir(new)) if gd else None,
@@ -4993,7 +5009,7 @@ def move_scene_to_classic(c, fid, title, year):
     moved = [(m["old"], m["new"])]
     for a, b in m["sidecars"] + ([m["gallery"]] if m["gallery"] else []):
         try:
-            if os.path.exists(a) and not os.path.exists(b): _move(a, b); moved.append((a, b))
+            if os.path.exists(a) and not os.path.exists(b): _move(a, b); moved.append((a, b)); artexport.carry_key(c, a, b)
         except OSError: pass  # the video moved; a stuck sidecar stays where it was
     c.execute("UPDATE files SET path=?, missing=0 WHERE id=?", (m["new"], m["file_id"]))
     c.execute("UPDATE OR IGNORE sub_probe SET path=? WHERE path=?", (m["new"], m["old"]))
@@ -5140,7 +5156,7 @@ def _stem_sidecars(folder, stem, video_path, new_dir, new_stem):
             if y.lower().startswith(stem.lower() + " - gallery") or y.lower() == stem.lower() + " - gallery":
                 out.append((p, os.path.join(new_dir, new_stem + y[len(stem):]), "gallery"))
             continue
-        if not y.lower().startswith(prefix): continue
+        if not (y.lower().startswith(prefix) or artexport.poster_name_match(y, stem)): continue
         dest = os.path.join(new_dir, new_stem + y[len(stem):])
         ext = os.path.splitext(y)[1].lower()
         kind = "subtitle" if ext in getattr(_submod, "SUB_EXT", {}) else "sidecar"
@@ -5294,7 +5310,7 @@ def do_movie_moves(c, moves):
             if os.path.isdir(src):
                 import shutil; shutil.move(src, dst)
             else:
-                os.rename(src, dst)
+                os.rename(src, dst); artexport.carry_key(c, src, dst)
             done_pairs.append((m["old"], dst)); done_physical.append((src, dst))
             if m["kind"] == "file" and m.get("file_id"):
                 c.execute("UPDATE files SET path=?, missing=0 WHERE id=?", (dst, m["file_id"]))
@@ -6953,6 +6969,11 @@ def dashboard():
         d = repmod.dashboard(c, today, S)
         d["health"]["rename_waiting"] = len(soft_match_ids(c, matched_only=True))  # same set as the Rename waiting view (whole library), from stored paths
         d["stats"]["movies"], d["stats"]["movies_lib"] = dash_movies(c)
+        d["favorites"] = {}  # hearted titles per library source, each with the filter that opens them
+        for k, fk in scopes.items():
+            if k == "films": continue
+            w2, a2 = build_query(dict(fk_api(fk), fav="1"))
+            d["favorites"][k] = dict(n=c.execute(f"SELECT COUNT(*) FROM films f {w2}", a2).fetchone()[0], filter=dict(fk, fav="1"))
         d["scope"], d["scopes"], d["scope_filter"] = scope, scopes, scopes.get(scope, {})
     finally: c.close()
     d["computed_at"] = time.time(); DASH[scope] = dict(at=time.time(), day=today, data=d)

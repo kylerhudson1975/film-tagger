@@ -5,6 +5,10 @@ upload/crop/reset) or the explicit Export buttons/endpoints. Never batch, never 
 not write itself, never reads folder art back into the app.
 
 Film poster naming, per existing parent folder of the film's (non-missing) video files:
+  * a SCENE, or any film that shares its folder with another film, gets its own "<video file name>-poster.<ext>" (the
+    Kodi/Jellyfin convention), so many posters can live side by side in one studio folder; a differing foreign file of
+    that name is never touched ("<video file name>-poster-filmtagger.<ext>" is used instead). The folder's shared
+    poster.* is never written or replaced for these films. A film alone in its folder keeps the rules below.
   * a poster.* / poster-filmtagger.* already holding the same bytes -> nothing written (idempotent);
   * no poster.* in the folder -> poster.<ext>;
   * otherwise -> poster-filmtagger.<ext> (the user's own Poster.jpg etc. is left alone).
@@ -55,6 +59,39 @@ def _artroot(dst):
     if os.path.basename(d) == "People" and os.path.basename(os.path.dirname(d)) == SUB: return os.path.dirname(d)
     return os.path.join(d, SUB)
 
+def poster_name_match(name, stem):
+    """True for '<stem>-poster.<img ext>' and '<stem>-poster-filmtagger.<img ext>' (case-insensitive): the per-film poster
+    that travels with the video when it is renamed, moved or replaced."""
+    b, e = os.path.splitext(name or "")
+    if e.lower() not in EXTS or not stem: return False
+    b = b.lower(); st = stem.lower()
+    return b == st + "-poster" or b == st + "-poster-filmtagger"
+
+def carry_key(c, old, new):
+    """A poster file Film Tagger wrote was renamed/moved: move its 'ours' record so a later export still recognises it."""
+    try:
+        v = db.get_setting(c, _key(old))
+        if v and _key(old) != _key(new):
+            db.set_setting(c, _key(new), v); c.execute("DELETE FROM settings WHERE key=?", (_key(old),)); c.commit()
+    except Exception:
+        pass
+
+def _norm(p): return os.path.normcase(os.path.abspath(p))
+
+def shares_folder(c, fid, d):
+    """True when another film also has a (non-missing) video file directly in folder d."""
+    nd = _norm(d)
+    for fid2, p in c.execute("SELECT film_id, path FROM files WHERE film_id<>? AND COALESCE(missing,0)=0 AND instr(lower(path), lower(?))=1", (fid, os.path.abspath(d).rstrip("\\/"))):
+        if _norm(os.path.dirname(p or "")) == nd: return True
+    return False
+
+def film_stem(c, fid, d):
+    """File-name stem of the film's first (non-missing) video directly in folder d."""
+    nd = _norm(d)
+    for (p,) in c.execute("SELECT path FROM files WHERE film_id=? AND COALESCE(missing,0)=0 ORDER BY id", (fid,)):
+        if _norm(os.path.dirname(p or "")) == nd: return os.path.splitext(os.path.basename(p))[0]
+    return None
+
 def _folder_posters(d):
     try: names = os.listdir(d)
     except OSError: return []
@@ -65,8 +102,24 @@ def export_poster(c, fid, src):
     if not src or not os.path.isfile(src): return [dict(status="no local poster")]
     digest = sha(src); ext = os.path.splitext(src)[1].lower() or ".jpg"
     res = []
+    kind = (c.execute("SELECT kind FROM films WHERE id=?", (fid,)).fetchone() or [None])[0]
     for d in film_folders(c, fid):
         try:
+            stem = film_stem(c, fid, d)
+            if stem and (kind == "scene" or shares_folder(c, fid, d)):  # own poster per film: never the folder's shared poster.*
+                try: names = os.listdir(d)
+                except OSError: names = []
+                mine = [n for n in names if poster_name_match(n, stem)]
+                hit = next((n for n in mine if sha(os.path.join(d, n)) == digest), None)
+                if hit: res.append(dict(folder=d, file=hit, status="same")); continue
+                plain = [n for n in mine if os.path.splitext(n)[0].lower() == stem.lower() + "-poster"]
+                name = f"{stem}-poster{ext}"
+                if plain:
+                    ours = next((n for n in plain if (db.get_setting(c, _key(os.path.join(d, n))) or {}).get("sha") == sha(os.path.join(d, n))), None)
+                    name = ours if ours and os.path.splitext(ours)[1].lower() == ext else f"{stem}-poster-filmtagger{ext}"
+                st = _write(c, src, os.path.join(d, name), digest)
+                if st == "foreign": name = f"{stem}-poster-filmtagger{ext}"; st = _write(c, src, os.path.join(d, name), digest)
+                res.append(dict(folder=d, file=name, status=st)); continue
             existing = _folder_posters(d); hit = next((n for n in existing if sha(os.path.join(d, n)) == digest), None)
             if hit: res.append(dict(folder=d, file=hit, status="same")); continue
             plain = [n for n in existing if os.path.splitext(n)[0].lower() == "poster"]

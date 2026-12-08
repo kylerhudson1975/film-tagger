@@ -13,6 +13,7 @@ import hashlib, os, time, shutil, json, threading, re
 import db
 import resolution as resmod
 import subtitles as submod
+import artexport
 
 LOCK = threading.Lock()  # one upgrade at a time
 PROGRESS_LOCK = threading.Lock()
@@ -80,10 +81,11 @@ def sidecars(old_video, new_video):
     for x in names:
         p = os.path.join(d, x)
         ext = os.path.splitext(x)[1].lower()
-        if ext not in SIDE_EXT or not os.path.isfile(p): continue
-        if not x.lower().startswith(st.lower() + "."): continue
+        poster = artexport.poster_name_match(x, st)  # '<old name>-poster.jpg': the per-film poster copy goes with the new file
+        if (ext not in SIDE_EXT and not poster) or not os.path.isfile(p): continue
+        if not (poster or x.lower().startswith(st.lower() + ".")): continue
         t = os.path.join(nd, nst + x[len(st):])
-        it = dict(path=p, target=t, ok=True, reason=None, kind=SIDE_EXT[ext])
+        it = dict(path=p, target=t, ok=True, reason=None, kind="Poster" if poster else SIDE_EXT[ext])
         if _n(t) == _n(p): it.update(ok=False, reason="Already matches the new file")
         elif os.path.exists(t): it.update(ok=False, reason="A file with the new name is already there")
         elif not db.same_drive(p, t): it.update(ok=False, reason="On another drive")
@@ -487,6 +489,6 @@ def rename_sidecars(c, fid, file_id, old_path, paths):
     for it in sidecars(old_path, r[0]):
         if _n(it["path"]) not in want: continue
         if not it["ok"]: errors.append(f"{it['path']}: {it['reason']}"); continue
-        try: os.rename(it["path"], it["target"]); done.append(dict(path=it["path"], target=it["target"]))
+        try: os.rename(it["path"], it["target"]); artexport.carry_key(c, it["path"], it["target"]); done.append(dict(path=it["path"], target=it["target"]))
         except OSError as e: errors.append(f"{it['path']}: {e.strerror or e}")
     return done, errors

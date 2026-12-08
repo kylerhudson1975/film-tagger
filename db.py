@@ -440,6 +440,9 @@ def connect():
         if col not in cols: c.execute(f"ALTER TABLE films ADD COLUMN {col} TEXT")
     c.create_function("title_match", 4, title_match, deterministic=True)
     if "custom_poster" not in cols: c.execute("ALTER TABLE films ADD COLUMN custom_poster TEXT")  # user art; TMDB never touches it
+    if "favorite" not in cols: c.execute("ALTER TABLE films ADD COLUMN favorite INTEGER DEFAULT 0")  # heart on a film/scene card; only the heart toggle changes it
+    if "favorite_at" not in cols: c.execute("ALTER TABLE films ADD COLUMN favorite_at REAL")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_films_favorite ON films(favorite) WHERE favorite=1")
     for col, typ in (("poster_focus_x", "REAL"), ("poster_focus_src", "TEXT"), ("poster_focus_method", "TEXT"), ("poster_wide", "TEXT")):  # smart crop of wide scene covers
         if col not in cols: c.execute(f"ALTER TABLE films ADD COLUMN {col} {typ}")
     for col in PEOPLE_COLS:  # extra crew roles (nullable; existing rows untouched)
