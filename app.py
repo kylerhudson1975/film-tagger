@@ -904,6 +904,41 @@ def posteredit_save(fid):
     c.commit(); kick_focus()
     return jsonify(dict(get_film(fid).json, poster_note="edited (previous poster backed up)", can_restore=True, art_export=_art_export(c, fid)))
 
+@app.get("/api/films/<int:fid>/posteredit/blurfill")
+def posteredit_blurfill_preview(fid):
+    """?pos=top|center|bottom: JPEG preview of the current poster on a 2:3 canvas with a blurred, darkened copy of itself
+    behind it (blurfill.py). Nothing is saved."""
+    import blurfill
+    c = C(); bad = _pe_film(c, fid)
+    if bad: return bad
+    data, ext = _pe_load(_pe_current(c, fid))
+    if data is None: return jsonify(error=ext), 400
+    try: out, info = blurfill.blur_fill(data, request.args.get("pos", "center"))
+    except ValueError as e: return jsonify(error=str(e)), 400
+    return Response(out, mimetype="image/jpeg", headers={"Cache-Control": "no-store", "X-FT-Blurfill": json.dumps(info)})
+
+@app.post("/api/films/<int:fid>/posteredit/blurfill")
+def posteredit_blurfill_save(fid):
+    """{pos}: save the blur-filled 2:3 poster as the film's protected custom poster. The previous poster goes to
+    posters/backup/ (Restore previous); Last edited is bumped; a '<video>-poster.jpg' copy goes beside the video."""
+    import blurfill
+    c = C(); bad = _pe_film(c, fid)
+    if bad: return bad
+    d = (request.json or {}) if request.is_json else {}
+    data, ext = _pe_load(_pe_current(c, fid))
+    if data is None: return jsonify(error=ext), 400
+    try: out, info = blurfill.blur_fill(data, d.get("pos", "center"))
+    except ValueError as e: return jsonify(error=str(e)), 400
+    prev = _fp_backup_current(c, fid)
+    os.makedirs(POSTERS_DIR, exist_ok=True)
+    name = _poster_name(fid, "jpg")
+    with open(os.path.join(POSTERS_DIR, name), "wb") as fh: fh.write(out)
+    db.set_setting(c, _fp_prev_key(fid), {"value": prev, "at": time.time()})
+    ed = set(json.loads(c.execute("SELECT edited_fields FROM films WHERE id=?", (fid,)).fetchone()[0] or "[]")); ed.add("custom_poster")
+    c.execute("UPDATE films SET custom_poster=?, edited_fields=?, updated_at=? WHERE id=?", ("/posters/" + name, json.dumps(sorted(ed)), time.time(), fid))
+    c.commit(); kick_focus()
+    return jsonify(dict(get_film(fid).json, poster_note=f"blur filled to 2:3 ({info['width']}×{info['height']}; previous poster backed up)", can_restore=True, art_export=_art_export(c, fid)))
+
 @app.get("/api/films/<int:fid>")
 def get_film(fid):
     c = C(); r = c.execute("SELECT * FROM films WHERE id=?", (fid,)).fetchone()
