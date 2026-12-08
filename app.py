@@ -6070,7 +6070,8 @@ def scene_gallery(c, fid):
     n = len(gallerymod.images(folder)) if folder else 0
     r = c.execute("SELECT gallery_path, gallery_count FROM films WHERE id=?", (fid,)).fetchone()
     if r and (r[0] != folder or (r[1] or 0) != n):
-        c.execute("UPDATE films SET gallery_path=?, gallery_count=? WHERE id=?", (folder, n or None, fid)); c.commit()
+        # a gallery was added, removed or changed: count it as an edit so the scene rises in the 'Last edited' sort
+        c.execute("UPDATE films SET gallery_path=?, gallery_count=?, updated_at=? WHERE id=?", (folder, n or None, time.time(), fid)); c.commit()
     return kind, folder
 
 def refresh_galleries(c=None):
