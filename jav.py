@@ -145,19 +145,24 @@ def _strip_cast_from_title(title, names):
 
 # ---------------------------------------------------------------- R18.dev
 def _r18_by_cid(cid):
-    return _get_json(f"{R18}/combined={urllib.parse.quote(cid)}/json")
+    return _get_json(f"{R18}/combined={urllib.parse.quote(cid)}/json", timeout=45)  # R18.dev can take ~30 s from some networks
 
 
 def r18_lookup(code=None, cid=None):
     """-> normalised release or None."""
-    d = None
+    d, brief = None, None
     if cid: d = _r18_by_cid(cid)
     if not d and code:
         brief = _get_json(f"{R18}/dvd_id={urllib.parse.quote(code)}/json")
-        if brief and brief.get("content_id"): d = _r18_by_cid(brief["content_id"])
-    if not d and code:
+        if brief and brief.get("content_id"):
+            try: d = _r18_by_cid(brief["content_id"])
+            except Exception:  # slow full record: one retry before falling back to FANZA
+                try: d = _r18_by_cid(brief["content_id"])
+                except Exception: d = None
+    if not d and code and not (brief and brief.get("content_id")):
         for g in guess_content_ids(code):
-            d = _r18_by_cid(g)
+            try: d = _r18_by_cid(g)
+            except Exception: d = None
             if d: break
     if not d or not (d.get("content_id") or d.get("dvd_id")): return None
     acts = [dict(fanza_id=str(a.get("id")) if a.get("id") else None, name=" ".join((a.get("name_romaji") or "").split()) or None,
