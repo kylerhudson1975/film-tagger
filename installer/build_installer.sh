@@ -10,7 +10,7 @@ printf 'python312.zip\r\n.\r\nLib\\site-packages\r\n..\r\n\r\nimport site\r\n' >
 pip install -q --target "$B/stage/python/Lib/site-packages" --platform win_amd64 --python-version 3.12 \
   --implementation cp --only-binary=:all: -r "$SRC/requirements.txt" colorama
 rm -rf "$B/stage/python/Lib/site-packages/bin"
-for m in PIL flask cv2 numpy gallery_dl; do [ -d "$B/stage/python/Lib/site-packages/$m" ] || { echo "missing bundled package: $m" >&2; exit 1; }; done
+for m in PIL flask cv2 numpy gallery_dl httpx h2; do [ -d "$B/stage/python/Lib/site-packages/$m" ] || { echo "missing bundled package: $m" >&2; exit 1; }; done
 cp "$SRC"/*.py "$B/stage/"  # every app module (app.py imports metacritic, imdbyears, artexport, galleryadjust, ...)
 for f in FilmTagger.vbs LICENSE THIRD_PARTY.md README.md INSTALL.txt SMART_TAG_PROMPT.txt requirements.txt; do cp "$SRC/$f" "$B/stage/"; done
 mkdir "$B/stage/static" && cp "$SRC"/static/* "$B/stage/static/"

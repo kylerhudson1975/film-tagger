@@ -314,8 +314,8 @@ Covers everything since v1.2.3 (versions 1.2.4 to 1.2.15 were not published sepa
 - **✏ Rename file & folder** (film page) renames this item's folder, video file(s), same-name sidecars (`.srt`, `.nfo`, …) and a matching stills/gallery folder to the standard name: `Title (Year)` for movies, the usual scene name for scenes. A confirm step lists the old and new names. If the new name is already taken, nothing is changed.
 - **Restoring a removed item** now brings it back even if its file was moved or renamed in the meantime.
 
-### 📏 Height units
-- Choose how heights are shown on people pages: **both** (5′4″ (162 cm)), **metric** or **imperial**. Stored values are not changed.
+### 📏 Height
+- Heights are always shown as feet and inches with centimetres in parentheses, e.g. **5′4″ (162 cm)** or **6′1″ (185 cm)**, everywhere a height appears (person page, edit profile). Inches are rounded to the nearest whole inch. Stored values stay in centimetres; a height typed in feet and inches is converted to cm when saved.
 
 ### Other
 - New tests for automatic renaming, soft matches, deleting files and restoring removed items.

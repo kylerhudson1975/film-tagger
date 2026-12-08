@@ -3,3 +3,4 @@ opencv-python-headless>=4.8
 numpy
 gallery-dl  # GPL-2.0, used only as a separate program (python -m gallery_dl) by Find Gallery
 Pillow>=10
+httpx[http2]  # HTTP/2 client for the automatic Minnano-AV actress search (optional: without it JAV actress profiles fall back to FANZA)

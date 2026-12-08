@@ -1,5 +1,5 @@
 """Person pages: library people index, TMDB person resolution/caching, filmography with owned-film matching."""
-import os, re, json, time, datetime, threading, unicodedata, urllib.request, urllib.error, urllib.parse, http.client
+import math, os, re, json, time, datetime, threading, unicodedata, urllib.request, urllib.error, urllib.parse, http.client
 from collections import Counter as Counter_
 from flask import request, jsonify, send_from_directory
 import db
@@ -11,41 +11,50 @@ CREATE TABLE IF NOT EXISTS people(
   known_for TEXT, credits_json TEXT, tmdb_manual INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_people_tmdb ON people(tmdb_person_id);
 """
-# ---------- height display (Settings -> Height units: metric / imperial / both) ----------
-HEIGHT_UNITS = ("both", "metric", "imperial")
-_H_CM = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*(?:cm|centimet(?:er|re)s?)?\s*$", re.I)
-_H_M = re.compile(r"^\s*(\d(?:[.,]\d+)?)\s*(?:m|met(?:er|re)s?)\s*$", re.I)
-_H_FTIN = re.compile(r"^\s*(\d)\s*(?:'|′|’|ft\.?|feet|foot)\s*(?:(\d{1,2}(?:[.,]\d+)?)\s*(?:\"|″|”|''|′′|in\.?|inch(?:es)?)?)?\s*$", re.I)
-_H_IN = re.compile(r"^\s*(\d{2}(?:[.,]\d+)?)\s*(?:\"|″|in\.?|inch(?:es)?)\s*$", re.I)
+# ---------- height display: always feet and inches with cm in parentheses, e.g. 4′8″ (142 cm), 6′1″ (185 cm) ----------
+# Stored values stay as they are (almost always 'NNNcm'); only the display is formatted.
+_H_CM = re.compile(r"^(\d+(?:[.,]\d+)?)\s*(?:cm|centimet(?:er|re)s?)?$", re.I)
+_H_M = re.compile(r"^(\d(?:[.,]\d+)?)\s*(?:m|met(?:er|re)s?)$", re.I)
+_H_FTIN = re.compile(r"^(\d)\s*(?:'|′|’|`|ft\.?|feet|foot)\s*(?:(\d{1,2}(?:[.,]\d+)?)\s*(?:\"|″|”|''|′′|in\.?|inch(?:es)?)?)?$", re.I)
+_H_IN = re.compile(r"^(\d{2}(?:[.,]\d+)?)\s*(?:\"|″|”|''|in\.?|inch(?:es)?)$", re.I)
 
 def parse_height_cm(v):
-    """Height as stored ('162cm', '162', 162, '1.62 m', '5\'4"', '5 ft 4 in', '64 in') -> centimetres (float) or None."""
+    """Height as stored or typed ('162cm', '162', 162, '1.62 m', '5\'4"', '5 ft 4 in', '64 in', and the display form
+    '5′4″ (162 cm)') -> centimetres (float) or None."""
     if v is None or isinstance(v, bool): return None
     if isinstance(v, (int, float)): cm = float(v)
     else:
-        t = str(v).strip()
+        t = unicodedata.normalize("NFKC", str(v)).strip()  # full-width digits -> ASCII
+        m = re.fullmatch(r"(.*?)\s*\(\s*([^()]*?)\s*\)", t)  # 'X (Y)': prefer the cm part, else the feet/inches part
+        if m:
+            a, b = parse_height_cm(m.group(2)), parse_height_cm(m.group(1))
+            return a if a is not None else b
         if not t: return None
-        m = _H_CM.match(t)
-        if m: cm = float(m.group(1).replace(",", "."))
+        if _H_CM.match(t): cm = float(_H_CM.match(t).group(1).replace(",", "."))
         elif _H_M.match(t): cm = float(_H_M.match(t).group(1).replace(",", ".")) * 100
         elif _H_FTIN.match(t):
-            m = _H_FTIN.match(t); cm = (int(m.group(1)) * 12 + float((m.group(2) or "0").replace(",", "."))) * 2.54
+            m = _H_FTIN.match(t); inch = float((m.group(2) or "0").replace(",", "."))
+            if inch >= 12: return None
+            cm = (int(m.group(1)) * 12 + inch) * 2.54
         elif _H_IN.match(t): cm = float(_H_IN.match(t).group(1).replace(",", ".")) * 2.54
         else: return None
     return cm if 50 <= cm <= 272 else None
 
-def fmt_height(v, units="both"):
-    """Display a height in the chosen units; anything that can't be read as a height is returned unchanged."""
+def fmt_height(v, units=None):
+    """Display a height as feet and inches (prime ′ / double prime ″) with cm in parentheses: 4′8″ (142 cm).
+    Inches are rounded to the nearest whole inch (half up), carrying 12″ to the next foot. `units` is ignored (kept for
+    callers): Kyle wants this form everywhere a height is shown. Unreadable values are returned as typed."""
     cm = parse_height_cm(v)
     if cm is None: return v if v is None or isinstance(v, str) else str(v)
-    inches = round(cm / 2.54)          # round the total first, so 5' 11.6" becomes 6' 0", never 5' 12"
+    inches = math.floor(cm / 2.54 + 0.5)
     ft, inch = divmod(inches, 12)
-    imp, met = f"{ft}\u2032{inch}\u2033", f"{round(cm)} cm"
-    return met if units == "metric" else imp if units == "imperial" else f"{imp} ({met})"
+    return f"{ft}\u2032{inch}\u2033 ({round(cm)} cm)"
+
+HEIGHT_UNITS = ("both", "metric", "imperial")  # old Settings -> Height units choice; no longer changes the display
 
 def height_units(c):
-    u = db.get_setting(c, "height_units", "both")
-    return u if u in HEIGHT_UNITS else "both"
+    """Kept for the settings API; heights are always shown as 5′4″ (162 cm)."""
+    return "both"
 
 ROLE_COLS = db.PEOPLE_ROLES  # role -> films column
 ROLE_DEPT = {"cast": "Acting", "director": "Directing", "writer": "Writing", "producer": "Production",
@@ -414,6 +423,9 @@ def clean_value(k, v):
             v = d
         v = {str(a): str(b) for a, b in (v or {}).items() if str(b).startswith("http")}
         return json.dumps(v) if v else None
+    if k == "height":  # store centimetres ('162cm'); feet/inches or the display form '5′4″ (162 cm)' are converted
+        cm = parse_height_cm(v)
+        if cm is not None: return f"{round(cm)}cm"
     if k == "gender": return norm_gender(v)
     if k == "ethnicity": return ", ".join(dict.fromkeys(x for x in map(norm_ethnicity, eth_parts(v)) if x)) or None
     if k == "deathday":  # YYYY-MM-DD only; anything else clears it
@@ -1727,7 +1739,7 @@ def init(app, tmdb, posters_dir):
             id=pid, name=row["name"], aka=[n for n in names if n != row["name"]], tmdb_person_id=tp, manual=bool(row["tmdb_manual"]),
             source=source, classic=classic, adult=adult, tpdb_performer_id=tpid, tpdb_manual=bool(row["tpdb_manual"]),
             tpdb_url=tpid and f"https://theporndb.net/performers/{tpid}", aliases=json.loads(row["aliases"] or "[]"),
-            nationality=row["nationality"], ethnicity=row["ethnicity"], ethnicity_source=row["ethnicity_source"], gender=row["gender"], measurements=row["measurements"], height=row["height"], height_display=fmt_height(row["height"], height_units(c)), career=row["career"],
+            nationality=row["nationality"], ethnicity=row["ethnicity"], ethnicity_source=row["ethnicity_source"], gender=row["gender"], measurements=row["measurements"], height=row["height"], height_display=fmt_height(row["height"]), career=row["career"],
             links=links, iafd=next((v for k, v in links.items() if k.lower() == "iafd"), None),
             edited=json.loads(row["edited_fields"] or "[]"), photo_cropped=bool(row["photo_orig"] and os.path.exists(os.path.join(PHOTO_DIR, row["photo_orig"]))),
             merged=[dict(id=r2["id"], name=r2["name"]) for r2 in c.execute("SELECT id, name FROM people WHERE merged_into=? ORDER BY name", (pid,))],
