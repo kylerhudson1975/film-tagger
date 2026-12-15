@@ -7,7 +7,36 @@ Point it at the folders where your video files live. It builds a searchable cata
 
 > **New to this? See [INSTALL.txt](INSTALL.txt)** for step-by-step Windows setup: download `FilmTaggerSetup.exe`, double-click, done. No Python install or admin rights needed.
 
-**Contents:** [What's new in v1.5.0](#whats-new-in-v150) · [What's new in v1.4.3](#whats-new-in-v143) · [What's new in v1.4.2](#whats-new-in-v142) · [What's new in v1.4.1](#whats-new-in-v141) · [What's new in v1.4.0](#whats-new-in-v140) · [What's new in v1.3.5](#whats-new-in-v135) · [What's new in v1.3.4](#whats-new-in-v134) · [What's new in v1.3.3](#whats-new-in-v133) · [What's new in v1.3.2](#whats-new-in-v132) · [What's new in v1.3.1](#whats-new-in-v131) · [What's new in v1.3.0](#whats-new-in-v130) · [What's new in v1.2.16](#whats-new-in-v1216) · [What's new in v1.2.3](#whats-new-in-v123) · [What's new in v1.2.2](#whats-new-in-v122) · [What's new in v1.2.1](#whats-new-in-v121) · [What's new in v1.2.0](#whats-new-in-v120) · [What's new in v1.1.2](#whats-new-in-v112) · [What's new in v1.1.1](#whats-new-in-v111) · [Porn Scenes features](#porn-scenes-features) · [At a glance](#at-a-glance) · [Quick start](#quick-start) · [Feature guide](#feature-guide) · [Screenshots](#screenshots) · [Install](#install) · [Privacy](#privacy) · [Release history](#release-history) · [License](#license)
+**Contents:** [What's new in v1.6.0](#whats-new-in-v160) · [What's new in v1.5.0](#whats-new-in-v150) · [What's new in v1.4.3](#whats-new-in-v143) · [What's new in v1.4.2](#whats-new-in-v142) · [What's new in v1.4.1](#whats-new-in-v141) · [What's new in v1.4.0](#whats-new-in-v140) · [What's new in v1.3.5](#whats-new-in-v135) · [What's new in v1.3.4](#whats-new-in-v134) · [What's new in v1.3.3](#whats-new-in-v133) · [What's new in v1.3.2](#whats-new-in-v132) · [What's new in v1.3.1](#whats-new-in-v131) · [What's new in v1.3.0](#whats-new-in-v130) · [What's new in v1.2.16](#whats-new-in-v1216) · [What's new in v1.2.3](#whats-new-in-v123) · [What's new in v1.2.2](#whats-new-in-v122) · [What's new in v1.2.1](#whats-new-in-v121) · [What's new in v1.2.0](#whats-new-in-v120) · [What's new in v1.1.2](#whats-new-in-v112) · [What's new in v1.1.1](#whats-new-in-v111) · [Porn Scenes features](#porn-scenes-features) · [At a glance](#at-a-glance) · [Quick start](#quick-start) · [Feature guide](#feature-guide) · [Screenshots](#screenshots) · [Install](#install) · [Privacy](#privacy) · [Release history](#release-history) · [License](#license)
+
+## What's new in v1.6.0
+Poster Gallery for every film, Pretty Girls photo sets on performer profiles, Favorites, Blur fill for posters, English JAV metadata, and Film Tagger in its own app window.
+
+### Posters
+- **Poster Gallery:** each film can keep a `<video name> - POSTERS` folder beside the video, named like its GALLERY folder. In **Find Posters**, save any TMDB poster into it at full size, save the current main poster into it, or pick a saved poster as the main poster. Files you drop into the folder by hand show up too. Duplicates are skipped and nothing there is ever overwritten or deleted.
+- The POSTERS folder moves and renames with the video (Rename file & folder, scene renames, Upgrade, Relocate), and **Delete files** lists it with the film.
+- **Find Posters** shows bigger thumbnails and a large preview before you pick.
+- **Blur fill to 2:3** (Edit poster): puts the sharp original over a blurred, darkened copy of itself to make a proper poster shape. Choose top, centre or bottom, preview it, then save. The previous poster is backed up.
+- Scenes and films that share a folder get their own `<video>-poster.jpg` copy, which travels with renames and upgrades.
+
+### People
+- **Pretty Girls:** a performer's profile has an **📥 Add sets** window. Paste ViperGirls thread or post links (one per row), then use **Download all**, **Stop** or **Back to profile**. Each set goes into its own subfolder of her profile gallery. Cards update live while sets download, a set can be linked to a film, and a set that's already downloaded is never fetched twice. There's no login and no Cloudflare bypass, so a blocked download is reported on its row.
+- The profile gallery shows downloaded sets as cards with a search box, and loose photos stay in the main Gallery.
+- Person names are real links, so right-click, middle-click or Ctrl+click opens the profile in a new tab. Profile credits list newest first.
+- Heights always show as feet and inches with cm in brackets, for example 6′1″ (185 cm).
+
+### Favorites
+- A ♡ heart for films and scenes, in the Edit window and in the right-click menu (it applies to every selected card). The toolbar has a **Favorites** filter, and Favorites appears on the Dashboard.
+
+### Porn Scenes and JAV
+- **JAV metadata** by product code from R18.dev, FANZA and JavDB, with actress profiles from Minnano-AV. Titles, studios and names always come out in English, and the Japanese is kept as Original Title.
+- **ThePornDB:** every match runs as one Hard Match pass (apply, then studio, rename/move and flag). This fixes Soft Matches left by the scan, and a Load of a new id no longer keeps the old parent studio.
+- **Find Gallery** no longer stalls at "Resolving image host links". It handles imx.to's current layout and skips and reports links that fail. The Edit window shows the gallery buttons as soon as a download finishes.
+- A new or changed gallery moves the scene to the top of the **Last edited** sort. The "N file(s) waiting" rename count updates after every rename.
+
+### Window
+- Film Tagger opens in its own Chrome app window, without tabs or an address bar, using its own Chrome profile in the Film Tagger data folder, so it gets its own taskbar button. Without Chrome it opens in your default browser as before.
+- The toolbar is laid out in two tidy rows and no longer wraps unpredictably on smaller screens.
 
 ## What's new in v1.5.0
 Rename a film's file and folder in one click, Load Classic Porn details from IMDb, IAFD or the Adult Film Database, a fuller cast list, and a more reliable Find Gallery.
