@@ -49,6 +49,18 @@ def _gallery(old_video, new_video, cur_gallery):
             if not os.path.exists(dst): return None, dict(src=src, dst=dst, count=len(gallerymod.images(src)))
     return None, None
 
+def _posters(old_video, new_video):
+    """(src, dst) to rename a '<old stem> - POSTERS' folder (Poster Gallery) beside the new file, or None."""
+    if gallerymod.posters_find(new_video): return None
+    nd = os.path.dirname(new_video)
+    names = [os.path.basename(gallerymod.full_dir(old_video, gallerymod.PSUFFIX)), os.path.basename(gallerymod.canonical_dir(old_video, gallerymod.PSUFFIX))]
+    for nm in dict.fromkeys(names):
+        src = os.path.join(nd, nm)
+        if os.path.isdir(src):
+            dst = gallerymod.canonical_dir(new_video, gallerymod.PSUFFIX)
+            if not os.path.exists(dst): return src, dst
+    return None
+
 def plan(c, fid, file_id, new_path):
     """What relocating would do (nothing changes). (plan, None) or (None, (error, http status))."""
     f = c.execute("SELECT * FROM films WHERE id=?", (fid,)).fetchone()
@@ -95,6 +107,11 @@ def apply(c, fid, file_id, new_path, rename_gallery=False, merge_duplicate=False
         g = p["gallery_rename"]
         try: os.rename(g["src"], g["dst"]); entry["gallery_renamed"] = [g["src"], g["dst"]]
         except OSError as e: gal_note = f"The gallery folder could not be renamed: {e}"
+    if rename_gallery:  # the Poster Gallery follows the video like the photo gallery does
+        pr = _posters(old, new)
+        if pr:
+            try: os.rename(pr[0], pr[1]); entry["posters_renamed"] = [pr[0], pr[1]]
+            except OSError as e: gal_note = (gal_note + " " if gal_note else "") + f"The POSTERS folder could not be renamed: {e}"
     try:
         with open(log, "a", encoding="utf-8") as fh: fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
     except OSError: pass

@@ -41,7 +41,8 @@ class FindPosters(unittest.TestCase):
         self.assertEqual(path, "movie/9453/images"); self.assertEqual(key, "secret-key")
         self.assertNotIn("include_image_language", p)  # unfiltered: every language, sorted en/null first
         self.assertEqual([x["file_path"] for x in j["posters"]], ["/en_hi.jpg", "/none.jpg", "/en_low.jpg", "/de1.jpg"])
-        self.assertEqual(j["posters"][0]["thumb"], "https://image.tmdb.org/t/p/w342/en_hi.jpg")
+        self.assertEqual(j["posters"][0]["thumb"], "https://image.tmdb.org/t/p/w500/en_hi.jpg")
+        self.assertEqual(j["posters"][0]["preview"], "https://image.tmdb.org/t/p/w780/en_hi.jpg")
         self.assertEqual((j["posters"][1]["lang"], j["posters"][1]["width"], j["posters"][1]["height"]), (None, 2000, 3000))
         self.assertNotIn("secret-key", json.dumps(j))
 

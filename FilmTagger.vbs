@@ -72,7 +72,10 @@ For Each c In Array(sh.ExpandEnvironmentStrings("%ProgramFiles%") & "\Google\Chr
   If chrome = "" And fso.FileExists(c) Then chrome = c
 Next
 If chrome <> "" Then
-  sh.Run """" & chrome & """ --start-maximized " & url, 3, False
+  ' Opens Film Tagger as its own Chrome app window (no tabs/address bar) using a dedicated Chrome profile
+  ' folder, so Windows gives it a stable taskbar identity (Chrome.localhost_/.chrome-app.Default) that the
+  ' pinned/Desktop Film Tagger shortcuts carry too -> one taskbar button, in the pinned slot.
+  sh.Run """" & chrome & """ --app=" & url & " --user-data-dir=""" & sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\Film Tagger Data\chrome-app"" --start-maximized", 3, False
 Else
   sh.Run url, 3, False
 End If

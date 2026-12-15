@@ -16,7 +16,7 @@ import iafdload
 import afdbload
 import artexport
 
-APP_VERSION = "1.5.0"  # keep in sync with installer/FilmTagger.nsi APPVER
+APP_VERSION = "1.6.0"  # keep in sync with installer/FilmTagger.nsi APPVER
 REPO = "kylerhudson1975/film-tagger"
 
 app = Flask(__name__, static_folder="static")
@@ -489,6 +489,7 @@ def _art_export(c, fid):
         import artexport
         v = (c.execute("SELECT custom_poster FROM films WHERE id=?", (fid,)).fetchone() or [None])[0] or ""
         if not v.startswith("/posters/") or v.startswith("/posters/backup/"): return [dict(status="no local poster")]
+        _pg_copy_main(c, fid, os.path.join(POSTERS_DIR, os.path.basename(v)))  # keep a copy in an existing POSTERS folder
         return artexport.export_poster(c, fid, os.path.join(POSTERS_DIR, os.path.basename(v)))
     except Exception as e:
         return [dict(status=f"error: {type(e).__name__}")]
@@ -673,7 +674,7 @@ def findposters(fid):
     for p in fp_sort(m.get("posters") or []):
         fp = p.get("file_path") or ""
         if not FP_PATH_RE.match(fp): continue
-        out.append(dict(file_path=fp, thumb=TMDB_IMG + "w342" + fp, lang=p.get("iso_639_1") or None,
+        out.append(dict(file_path=fp, thumb=TMDB_IMG + "w500" + fp, preview=TMDB_IMG + "w780" + fp, source="TMDB", lang=p.get("iso_639_1") or None,
                         width=p.get("width"), height=p.get("height"),
                         vote_average=p.get("vote_average"), vote_count=p.get("vote_count")))
     return jsonify(matched=True, tmdb_id=r["tmdb_id"], posters=out, can_restore=can_restore)
@@ -707,6 +708,10 @@ def findposters_set(fid):
     if not FP_PATH_RE.match(fp): return jsonify(error="Not a TMDB poster path"), 400
     data, ext = _fp_download(fp)
     if data is None: return jsonify(error=ext), 502
+    return _fp_apply(c, fid, data, ext, "set from TMDB (previous poster backed up)")
+
+def _fp_apply(c, fid, data, ext, note):
+    """Make these image bytes the film's custom poster (shared by the Find Posters pick and the Poster Gallery)."""
     prev = _fp_backup_current(c, fid)
     os.makedirs(POSTERS_DIR, exist_ok=True)  # same folder + naming as uploads (old file already moved to backup)
     name = f"film-{fid}-{int(time.time())}.{ext}"
@@ -718,7 +723,7 @@ def findposters_set(fid):
     ed = set(json.loads(c.execute("SELECT edited_fields FROM films WHERE id=?", (fid,)).fetchone()[0] or "[]")); ed.add("custom_poster")
     c.execute("UPDATE films SET custom_poster=?, edited_fields=?, updated_at=? WHERE id=?", (val, json.dumps(sorted(ed)), time.time(), fid))
     c.commit(); kick_focus()
-    return jsonify(dict(get_film(fid).json, poster_note="set from TMDB (previous poster backed up)", can_restore=True, art_export=_art_export(c, fid)))
+    return jsonify(dict(get_film(fid).json, poster_note=note, can_restore=True, art_export=_art_export(c, fid)))
 
 @app.post("/api/films/<int:fid>/findposters/restore")
 def findposters_restore(fid):
@@ -733,6 +738,205 @@ def findposters_restore(fid):
     c.execute("DELETE FROM settings WHERE key=?", (_fp_prev_key(fid),))
     _set_custom_poster(c, fid, val); c.commit(); kick_focus()
     return jsonify(dict(get_film(fid).json, poster_note="previous poster restored", can_restore=False, art_export=_art_export(c, fid)))
+
+# ---------- Poster Gallery: '<video stem> - POSTERS' folder beside the video (same naming as GALLERY; created on the first save) ----------
+import threading as _pgth, hashlib as _pgh
+_PG_LOCK = _pgth.Lock()
+_PG_SIZE = {}   # (path, size, mtime) -> (w, h)
+_PG_SHA = {}    # (path, size, mtime) -> sha1 hex
+
+def _pg_folder(c, fid):
+    """-> (existing POSTERS folder or None, folder a save would create or None when the drive/folder is not reachable)."""
+    paths = [r["path"] for r in c.execute("SELECT path FROM files WHERE film_id=? ORDER BY id", (fid,)) if r["path"]]
+    for p in paths:
+        d = gallerymod.posters_find(p)
+        if d: return d, d
+    for p in paths:
+        if os.path.isdir(os.path.dirname(p)): return None, gallerymod.canonical_dir(p, gallerymod.PSUFFIX)
+    return None, None
+
+def _pg_dims(src):
+    """(w, h) of an image given as a path or bytes (header only), or (None, None)."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else src) as im: return int(im.size[0]), int(im.size[1])
+    except Exception:
+        return None, None
+
+def _pg_key(p):
+    st = os.stat(p); return (os.path.normcase(p), st.st_size, int(st.st_mtime))
+
+def _pg_file_dims(p):
+    try: k = _pg_key(p)
+    except OSError: return None, None
+    if k not in _PG_SIZE: _PG_SIZE[k] = _pg_dims(p)
+    return _PG_SIZE[k]
+
+def _pg_file_sha(p):
+    try: k = _pg_key(p)
+    except OSError: return None
+    if k not in _PG_SHA:
+        try:
+            with open(p, "rb") as fh: _PG_SHA[k] = _pgh.sha1(fh.read()).hexdigest()
+        except OSError: return None
+    return _PG_SHA[k]
+
+def _pg_img(c, fid, name):
+    ex, _ = _pg_folder(c, fid)
+    if not ex or not isinstance(name, str) or "/" in name or "\\" in name: return None
+    return gallerymod.safe_name(ex, name)
+
+def _pg_copy_main(c, fid, src, create=False):
+    """Save a copy of the film's custom poster file into its POSTERS folder (only when the folder already exists, unless
+    create=True). An identical image (SHA-1) already there is skipped; nothing is ever overwritten or deleted.
+    Never raises. -> (status 'saved'|'duplicate'|'nofolder'|'error', file name or None, folder or None)."""
+    try:
+        ex, plan = _pg_folder(c, fid); dest = ex or (plan if create else None)
+        if not dest or not os.path.isfile(src): return "nofolder", None, None
+        with open(src, "rb") as fh: data = fh.read()
+        sha = _pgh.sha1(data).hexdigest()
+        with _PG_LOCK:
+            names = gallerymod._imgs_in(dest) if ex else []
+            for n in names:
+                if _pg_file_sha(os.path.join(dest, n)) == sha: return "duplicate", n, dest
+            ext = sniff_image(data) or "jpg"; w, h = _pg_dims(data)
+            idx = 1 + max([int(m.group(1)) for m in (_fp_re.match(r"Custom (\d+) ", n) for n in names) if m] or [0])
+            name = f"Custom {idx:02d} {w or '?'}x{h or '?'}.{ext}"
+            os.makedirs(dest, exist_ok=True)
+            path = os.path.join(dest, name); tmp = path + ".part"
+            with open(tmp, "wb") as fh: fh.write(data)
+            os.replace(tmp, path)
+        return "saved", name, dest
+    except Exception:
+        return "error", None, None
+
+def _pg_main_path(c, fid):
+    cp = (c.execute("SELECT custom_poster FROM films WHERE id=?", (fid,)).fetchone() or [None])[0] or ""
+    if cp.startswith("/posters/") and not cp.startswith("/posters/backup/"):
+        p = os.path.join(POSTERS_DIR, os.path.basename(cp))
+        if os.path.isfile(p): return cp, p
+    return None, None
+
+@app.post("/api/films/<int:fid>/posters/save-main")
+def pg_save_main(fid):
+    """Save a copy of the current custom (main) poster into the POSTERS folder, creating it if needed."""
+    c = C(); cp, p = _pg_main_path(c, fid)
+    if not p: return jsonify(error="This film has no custom main poster to save"), 400
+    st, name, dest = _pg_copy_main(c, fid, p, create=True)
+    if st in ("nofolder", "error"): return jsonify(error="Could not save it (the film's folder is not reachable?)"), 400
+    return jsonify(ok=True, status=st, name=name)
+
+@app.get("/api/films/<int:fid>/posters/gallery")
+def pg_list(fid):
+    """The film's Poster Gallery (posters already saved in its POSTERS folder, including files dropped in by hand)."""
+    c = C(); r = c.execute("SELECT kind FROM films WHERE id=?", (fid,)).fetchone()
+    if not r: return jsonify(error="not found"), 404
+    ex, plan = _pg_folder(c, fid); imgs = []; main = None; msha = None
+    cp, mp = _pg_main_path(c, fid)
+    if mp:
+        msha = _pg_file_sha(mp); mw, mh = _pg_file_dims(mp)
+        main = dict(name=os.path.basename(mp), url=cp, width=mw, height=mh, size=os.path.getsize(mp), in_gallery=False)
+    if ex:
+        for n in gallerymod._imgs_in(ex):
+            p = os.path.join(ex, n); w, h = _pg_file_dims(p)
+            try: sz = os.path.getsize(p)
+            except OSError: continue
+            cur = bool(msha) and _pg_file_sha(p) == msha
+            if cur: main["in_gallery"] = True
+            imgs.append(dict(name=n, width=w, height=h, size=sz, current=cur))
+    return jsonify(exists=bool(ex), available=bool(ex or plan), folder=os.path.basename(ex or plan or ""), path=ex or plan,
+                   kind=r["kind"], images=imgs, count=len(imgs), main=main)
+
+@app.get("/api/films/<int:fid>/posters/gallery/thumb")
+def pg_thumb(fid):
+    p = _pg_img(C(), fid, request.args.get("name"))
+    if not p: return jsonify(error="not found"), 404
+    t = gallerymod.thumb(p, GALLERY_THUMBS, px=520)
+    return send_file(t or p, max_age=86400 * 30)
+
+@app.get("/api/films/<int:fid>/posters/gallery/image")
+def pg_image(fid):
+    p = _pg_img(C(), fid, request.args.get("name"))
+    if not p: return jsonify(error="not found"), 404
+    return send_file(p, max_age=3600)
+
+def _fp_download_raw(fp):
+    """Full-resolution TMDB poster exactly as TMDB serves it (no shrinking). Returns (bytes, ext) or (None, error)."""
+    last = "Could not download that poster"
+    for size in ("original", "w780"):
+        try:
+            req = urllib.request.Request(TMDB_IMG + size + fp, headers={"User-Agent": "FilmTagger", "Accept": "image/*"})
+            with urllib.request.urlopen(req, timeout=30) as resp: data = resp.read(POSTER_SRC_MAX + 1)
+        except Exception as e:
+            last = f"Could not download that poster ({type(e).__name__})"; continue
+        if len(data) > POSTER_SRC_MAX: last = "Image is too large (max 200 MB)"; continue
+        ext = sniff_image(data)
+        if not ext: last = "TMDB did not return an image"; continue
+        return data, ext
+    return None, last
+
+@app.post("/api/films/<int:fid>/posters/save")
+def pg_save(fid):
+    """{file_path:"/abc.jpg", lang?} - save that TMDB poster, full size, into the film's POSTERS folder (created now if needed).
+    Skips it when the same TMDB poster is already there (name carries its TMDB id) or an identical image (SHA-1) is."""
+    c = C(); r, bad = _fp_movie(c, fid)
+    if bad: return bad
+    b = (request.json or {}) if request.is_json else {}
+    fp = (b.get("file_path") or "").strip()
+    if not FP_PATH_RE.match(fp): return jsonify(error="Not a TMDB poster path"), 400
+    ex, plan = _pg_folder(c, fid); dest = ex or plan
+    if not dest: return jsonify(error="The film's folder is not reachable (drive unplugged?)"), 400
+    stem = os.path.splitext(fp[1:])[0]; tag = "[" + stem + "]"
+    lang = str(b.get("lang") or "").lower(); lang = lang if _fp_re.fullmatch(r"[a-z]{2}", lang) else "xx"
+    with _PG_LOCK:
+        names = gallerymod._imgs_in(dest) if ex else []
+        if any(tag.lower() in n.lower() for n in names):
+            return jsonify(ok=True, status="duplicate", reason="That TMDB poster is already in the gallery", folder=os.path.basename(dest))
+        data, ext = _fp_download_raw(fp)
+        if data is None: return jsonify(error=ext), 502
+        sha = _pgh.sha1(data).hexdigest()
+        for n in names:
+            if _pg_file_sha(os.path.join(dest, n)) == sha:
+                return jsonify(ok=True, status="duplicate", reason="An identical image is already in the gallery (" + n + ")", folder=os.path.basename(dest))
+        w, h = _pg_dims(data)
+        idx = 1 + max([int(m.group(1)) for m in (_fp_re.match(r"TMDB (\d+) ", n) for n in names) if m] or [0])
+        name = f"TMDB {idx:02d} {w or '?'}x{h or '?'} {lang} {tag}.{ext}"
+        os.makedirs(dest, exist_ok=True)
+        path = os.path.join(dest, name); tmp = path + ".part"
+        with open(tmp, "wb") as fh: fh.write(data)
+        os.replace(tmp, path)
+    return jsonify(ok=True, status="saved", name=name, width=w, height=h, size=len(data), folder=os.path.basename(dest))
+
+@app.post("/api/films/<int:fid>/posters/gallery/set")
+def pg_set(fid):
+    """{name} - make a poster from the Poster Gallery the film's main (custom) poster, through the same code as a Find Posters pick."""
+    c = C()
+    if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone(): return jsonify(error="not found"), 404
+    p = _pg_img(c, fid, ((request.json or {}).get("name") if request.is_json else None))
+    if not p: return jsonify(error="That poster is not in the gallery"), 404
+    try:
+        with open(p, "rb") as fh: data = fh.read(POSTER_SRC_MAX + 1)
+    except OSError as e: return jsonify(error=f"Could not read that file ({e.strerror or type(e).__name__})"), 500
+    ext = sniff_image(data)
+    if not ext: return jsonify(error="That file is not a JPG, PNG or WebP image"), 400
+    if len(data) > POSTER_MAX:
+        data, ext = fit_poster(data)
+        if data is None: return jsonify(error=ext), 400
+    return _fp_apply(c, fid, data, ext, "set from the Poster Gallery (previous poster backed up)")
+
+@app.post("/api/films/<int:fid>/posters/open")
+def pg_open(fid):
+    """Open the POSTERS folder in Explorer. {create:true} creates it first (only when the user asks to)."""
+    c = C()
+    if not c.execute("SELECT 1 FROM films WHERE id=?", (fid,)).fetchone(): return jsonify(error="not found"), 404
+    ex, plan = _pg_folder(c, fid)
+    if not ex:
+        if not plan: return jsonify(error="The film's folder is not reachable (drive unplugged?)"), 400
+        if not ((request.json or {}).get("create") if request.is_json else False): return jsonify(error="No POSTERS folder yet"), 404
+        os.makedirs(plan, exist_ok=True); ex = plan
+    if os.name != "nt": return jsonify(error="Only available on Windows"), 400
+    os.startfile(ex)
+    return jsonify(ok=True, folder=ex)
 
 # ---------- Poster editor: crop / rotate / flip the current poster (done on the full-size original with OpenCV) ----------
 PE_Q = 95             # JPEG quality of an edited poster
@@ -1244,6 +1448,14 @@ def _df_files_plan(c, fid, roots, mine, others):
         elif _df_norm(p) in others: it["reason"] = "This file also belongs to another item"
         else: it.update(ok=True, size=os.path.getsize(p))
         out.append(it)
+        pd = gallerymod.posters_find(p)
+        if pd:
+            pi = dict(key=f"p{i}", kind="posters", path=pd, size=None, count=0, ok=False, reason=None); npd = _df_norm(pd)
+            if not df_inside_roots(pd, roots): pi["reason"] = "Not inside a library folder"
+            elif any(o == npd or o.startswith(npd + os.sep) for o in others): pi["reason"] = "This folder holds another item's files"
+            elif any(os.path.splitext(x)[1].lower() in db.VIDEO_EXT for _, _, ns in os.walk(pd) for x in ns): pi["reason"] = "This folder contains video files"
+            else: pi["count"], pi["size"] = _df_dir_size(pd); pi["ok"] = True
+            out.append(pi)
         kind, g = gallerymod.find(p, db.VIDEO_EXT)
         if not g: continue
         gi = dict(key=f"g{i}", kind="gallery", path=g, size=None, count=0, ok=False, reason=None)
@@ -4920,13 +5132,17 @@ def plan_scene_rename(c, fid):
         if gd:
             gnew = gallerymod.canonical_dir(new)
             if os.path.normcase(gnew) != os.path.normcase(gd) and not os.path.exists(gnew): gal = (gd, gnew)
-        if new == old and not gal: continue
+        pd = gallerymod.posters_find(old); pos = None
+        if pd:
+            pnew = gallerymod.canonical_dir(new, gallerymod.PSUFFIX)
+            if os.path.normcase(pnew) != os.path.normcase(pd) and not os.path.exists(pnew): pos = (pd, pnew)
+        if new == old and not gal and not pos: continue
         st, dd = os.path.splitext(os.path.basename(old))[0], os.path.dirname(old)
         side = [(os.path.join(dd, y), os.path.splitext(new)[0] + y[len(st):]) for y in os.listdir(dd)
                 if (y.lower().startswith(st.lower() + ".") or artexport.poster_name_match(y, st)) and os.path.normcase(os.path.join(dd, y)) != os.path.normcase(old)
                 and not os.path.isdir(os.path.join(dd, y))]  # '<stem>-poster.jpg' (per-film poster) travels with the video
         if new == old: side = []
-        out.append(dict(file_id=x["id"], old=old, new=new, root=root, sidecars=side, gallery=gal))
+        out.append(dict(file_id=x["id"], old=old, new=new, root=root, sidecars=side, gallery=gal, posters=pos))
     return out, None
 
 def do_scene_moves(c, moves):
@@ -4938,12 +5154,14 @@ def do_scene_moves(c, moves):
         old, new = m["old"], m["new"]
         if os.path.exists(new) and os.path.normcase(new) != os.path.normcase(old): continue  # appeared since planning
         g0 = m.get("gallery")
-        if not db.same_drive(old, new) or any(not db.same_drive(a, b) for a, b in m["sidecars"]) or (g0 and not db.same_drive(*g0)):
+        if not db.same_drive(old, new) or any(not db.same_drive(a, b) for a, b in m["sidecars"]) or (g0 and not db.same_drive(*g0)) or (m.get("posters") and not db.same_drive(*m["posters"])):
             continue  # guard: refuse any cross-drive move
         os.makedirs(os.path.dirname(new), exist_ok=True)
         pairs = ([(old, new)] if new != old else []) + [(a, b) for a, b in m["sidecars"] if os.path.exists(a) and not os.path.exists(b)]
         g = m.get("gallery")
         if g and os.path.isdir(g[0]) and not os.path.exists(g[1]): pairs.append(g)
+        pp = m.get("posters")
+        if pp and os.path.isdir(pp[0]) and not os.path.exists(pp[1]): pairs.append(pp)
         for a, b in pairs:
             if os.path.isdir(a):
                 import shutil; shutil.move(a, b)
@@ -5031,7 +5249,9 @@ def plan_to_classic(c, fid, title, year):
             if (y.lower().startswith(st.lower() + ".") or artexport.poster_name_match(y, st)) and os.path.normcase(os.path.join(dd, y)) != os.path.normcase(old)
             and os.path.isfile(os.path.join(dd, y))]
     _, gd = gallerymod.find(old, db.VIDEO_EXT)
+    pd = gallerymod.posters_find(old)
     return dict(file_id=rows[0]["id"], old=old, new=new, folder=folder, sidecars=side, gallery=(gd, gallerymod.canonical_dir(new)) if gd else None,
+                posters=(pd, gallerymod.canonical_dir(new, gallerymod.PSUFFIX)) if pd else None,
                 title=title.strip(), year=year), None
 
 def _move(a, b):
@@ -5059,7 +5279,7 @@ def move_scene_to_classic(c, fid, title, year):
         except OSError: pass
         return None, f"Could not move the file (nothing changed): {e}"
     moved = [(m["old"], m["new"])]
-    for a, b in m["sidecars"] + ([m["gallery"]] if m["gallery"] else []):
+    for a, b in m["sidecars"] + ([m["gallery"]] if m["gallery"] else []) + ([m["posters"]] if m.get("posters") else []):
         try:
             if os.path.exists(a) and not os.path.exists(b): _move(a, b); moved.append((a, b)); artexport.carry_key(c, a, b)
         except OSError: pass  # the video moved; a stuck sidecar stays where it was
@@ -5207,6 +5427,8 @@ def _stem_sidecars(folder, stem, video_path, new_dir, new_stem):
             # '<stem> - GALLERY' (or a suffix after the stem) moves with the video
             if y.lower().startswith(stem.lower() + " - gallery") or y.lower() == stem.lower() + " - gallery":
                 out.append((p, os.path.join(new_dir, new_stem + y[len(stem):]), "gallery"))
+            elif y.lower().startswith(stem.lower() + " - posters"):  # the Poster Gallery travels with the video too
+                out.append((p, os.path.join(new_dir, new_stem + y[len(stem):]), "posters"))
             continue
         if not (y.lower().startswith(prefix) or artexport.poster_name_match(y, stem)): continue
         dest = os.path.join(new_dir, new_stem + y[len(stem):])
@@ -5463,6 +5685,8 @@ def _rename_file_moves_ui(c, fid):
                 ui.append(dict(kind="sidecar", old=a, new=b))
             if m.get("gallery"):
                 ui.append(dict(kind="gallery", old=m["gallery"][0], new=m["gallery"][1]))
+            if m.get("posters"):
+                ui.append(dict(kind="posters", old=m["posters"][0], new=m["posters"][1]))
         # strict: refuse a planned name that already exists (scene planner would otherwise use ' (2)')
         for it in ui:
             if os.path.exists(it["new"]) and os.path.normcase(os.path.abspath(it["new"])) != os.path.normcase(os.path.abspath(it["old"])):

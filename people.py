@@ -2137,6 +2137,10 @@ def init(app, tmdb, posters_dir):
         """{name}: put the kept original back. The backup in `_originals` is not deleted."""
         return _pg_adjust(pid, "revert")
 
+    # ---------- Pretty Girls (prettygirls.py): ViperGirls photo sets into the person's gallery folder ----------
+    import prettygirls as pgirls
+    pgirls.register(app, C, _pg_row, _pg_review, person_entry)
+
     @app.post("/api/people/gallery_link")
     def people_gallery_link():
         """{root, apply}: match the root's subfolders (one per performer) to people by name/alias. apply=true links every

@@ -7,32 +7,40 @@ import os, re, hashlib
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 SUFFIX = " - GALLERY"
+PSUFFIX = " - POSTERS"  # per-film Poster Gallery folder, named exactly like the GALLERY one
 THUMB_PX = 240
 
 def is_gallery_dir(name):
     n = (name or "").strip().lower()
-    return n == "gallery" or n.endswith(SUFFIX.lower())
+    return n == "gallery" or n.endswith(SUFFIX.lower()) or n.endswith(PSUFFIX.lower())
 
 # Windows MAX_PATH is 260. Keep '<gallery folder>\\<photo file name>' (and gallery-dl's '.part' temp name) well under it:
 # the folder may be at most PATH_SAFE - NAME_RESERVE characters; a longer one gets a shortened, stable name.
 PATH_SAFE = 240
 NAME_RESERVE = 50
 
-def full_dir(video_path):
+def full_dir(video_path, suffix=SUFFIX):
     """The unshortened '<video stem> - GALLERY' folder (what older versions always used)."""
-    return os.path.splitext(video_path)[0] + SUFFIX
+    return os.path.splitext(video_path)[0] + suffix
 
-def short_dir(video_path, limit=PATH_SAFE - NAME_RESERVE):
+def short_dir(video_path, limit=PATH_SAFE - NAME_RESERVE, suffix=SUFFIX):
     """'<start of the video stem>~<6-char hash> - GALLERY' fitting in `limit` characters; same video path -> same name."""
     stem = os.path.splitext(video_path)[0]; folder, name = os.path.split(stem)
     h = hashlib.sha1(os.path.basename(stem).encode("utf-8")).hexdigest()[:6]
-    room = max(10, limit - len(folder) - 1 - len(SUFFIX) - 7)
-    return os.path.join(folder, name[:room].rstrip(" .,-") + "~" + h + SUFFIX)
+    room = max(10, limit - len(folder) - 1 - len(suffix) - 7)
+    return os.path.join(folder, name[:room].rstrip(" .,-") + "~" + h + suffix)
 
-def canonical_dir(video_path):
+def canonical_dir(video_path, suffix=SUFFIX):
     """Where a scene's gallery goes: the full name, or short_dir() when the full one would risk MAX_PATH."""
-    d = full_dir(video_path)
-    return d if len(d) <= PATH_SAFE - NAME_RESERVE else short_dir(video_path)
+    d = full_dir(video_path, suffix)
+    return d if len(d) <= PATH_SAFE - NAME_RESERVE else short_dir(video_path, suffix=suffix)
+
+def posters_find(video_path):
+    """The film's existing '<video stem> - POSTERS' folder (full or short ~hash name), or None."""
+    if not video_path: return None
+    for cd in dict.fromkeys((full_dir(video_path, PSUFFIX), canonical_dir(video_path, PSUFFIX))):
+        if os.path.isdir(cd): return cd
+    return None
 
 def _videos_in(folder, video_ext):
     try: names = os.listdir(folder)
@@ -103,11 +111,11 @@ def safe_name(folder, name):
     if os.path.dirname(rp) != root and os.path.dirname(os.path.dirname(rp)) != root: return None
     return p if os.path.isfile(p) else None
 
-def thumb(path, cache_dir):
+def thumb(path, cache_dir, px=THUMB_PX):
     """Path of a cached small JPEG thumbnail for an image (created on first use), or None if it can't be made."""
     try: st = os.stat(path)
     except OSError: return None
-    key = hashlib.sha1(f"{os.path.normcase(path)}|{st.st_size}|{int(st.st_mtime)}|{THUMB_PX}".encode("utf-8")).hexdigest()
+    key = hashlib.sha1(f"{os.path.normcase(path)}|{st.st_size}|{int(st.st_mtime)}|{px}".encode("utf-8")).hexdigest()
     out = os.path.join(cache_dir, key[:2], key + ".jpg")
     if os.path.exists(out): return out
     try:
@@ -115,7 +123,7 @@ def thumb(path, cache_dir):
         with open(path, "rb") as fh: data = fh.read()
         img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_REDUCED_COLOR_2 if len(data) > 400_000 else cv2.IMREAD_COLOR)
         if img is None: return None
-        h, w = img.shape[:2]; s = THUMB_PX / max(h, w)
+        h, w = img.shape[:2]; s = px / max(h, w)
         if s < 1: img = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok: return None
